@@ -84,10 +84,13 @@ from .style import (
     DANGER_BUTTON_BG,
     PENDING_FG,
     PRIMARY_BUTTON_BG,
+    READ_ROW_HUE,
     SCROLLBAR_HANDLE,
     SECONDARY_BUTTON_BG,
+    WRITE_ROW_HUE,
     action_button,
     mono_font,
+    row_tint,
     table_style,
 )
 
@@ -101,6 +104,9 @@ RADIO_COLUMN_WIDTH = 110
 ROW_HEIGHT = 44
 
 CONFLICT_MARK = "⚠ "
+
+# The hue a row is tinted with while its radio buttons say Read or Write.
+ROW_HUES = {READ: READ_ROW_HUE, WRITE: WRITE_ROW_HUE}
 
 MODE_TIPS = {
     HIDDEN: "The VM cannot see it at all",
@@ -360,6 +366,12 @@ class MainWindow(QMainWindow):
             item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             item.setIcon(file_icon if is_file else folder_icon)
             self.table.setItem(row, COL_NAME, item)
+            # A blank item under each radio cell (a file row's empty Write
+            # cell too), so the row's tint covers all of it.
+            for column in MODE_COLUMNS.values():
+                blank = QTableWidgetItem()
+                blank.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table.setItem(row, column, blank)
             group = QButtonGroup(self)
             for mode in FILE_MODES if is_file else MODES:
                 radio = QRadioButton()
@@ -409,10 +421,17 @@ class MainWindow(QMainWindow):
                 button.setChecked(True)
 
     def _paint(self, name: str) -> None:
-        """The row's label: amber and bold if marked, ⚠ if in conflict."""
-        item = self.table.item(self._rows[name], COL_NAME)
+        """The row: amber and bold if marked, ⚠ if in conflict, tinted for Read/Write."""
+        row = self._rows[name]
+        item = self.table.item(row, COL_NAME)
         if item is None:
             return
+        hue = ROW_HUES.get(self._desired[name] or "")
+        background = QBrush(row_tint(hue)) if hue is not None else None
+        for column in range(self.table.columnCount()):
+            cell = self.table.item(row, column)
+            if cell is not None:
+                cell.setData(Qt.ItemDataRole.BackgroundRole, background)
         state = self._states[name]
         pending = self.is_pending(name)
         prefix = CONFLICT_MARK if state.mode == CONFLICT else ""

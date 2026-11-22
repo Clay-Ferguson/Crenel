@@ -40,6 +40,15 @@ BUTTON_FG = "#f0f2ef"
 PENDING_FG = "#d49a2a"
 CONFLICT_FG = "#d0574f"
 
+# The whole row of a Read item is tinted yellow and of a Write item green, so
+# what the VM can see shows at a glance. Each tint is this hue blended into
+# the list's own background (`ROW_TINT_AMOUNT` of the hue), which keeps it
+# muted and keeps the theme's text color readable on it, dark theme or light.
+# Hidden rows keep the plain alternating stripes.
+READ_ROW_HUE = "#c9a83a"
+WRITE_ROW_HUE = "#6a9f58"
+ROW_TINT_AMOUNT = 0.32
+
 ACTION_BUTTON_PADDING = "8px 24px"
 CONTROL_BAR_PADDING = "5px 16px"
 
@@ -187,6 +196,17 @@ def tune_palette(app: QApplication) -> None:
     if base.lightness() < DARK_LIGHTNESS:
         palette.setColor(QPalette.ColorRole.AlternateBase, base.lighter(ALTERNATE_LIGHTEN))
     app.setPalette(palette)
+
+
+def row_tint(hue: str, amount: float = ROW_TINT_AMOUNT) -> QColor:
+    """`hue` blended into the palette's list background, `amount` of the way."""
+    base = QApplication.palette().color(QPalette.ColorRole.Base)
+    color = QColor(hue)
+    return QColor(
+        round(base.red() + (color.red() - base.red()) * amount),
+        round(base.green() + (color.green() - base.green()) * amount),
+        round(base.blue() + (color.blue() - base.blue()) * amount),
+    )
 
 
 def mono_font() -> QFont:

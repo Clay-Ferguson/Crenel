@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMessageBox
 from windowchrome import WindowFrame
 
@@ -18,6 +19,7 @@ from crenel.shares import (
     Change,
     FolderState,
 )
+from crenel.style import READ_ROW_HUE, WRITE_ROW_HUE, row_tint
 
 from conftest import ok_results
 
@@ -41,6 +43,37 @@ def test_clicking_marks_a_change(window):
     assert "1 change not applied yet" in window.status_text()
     window.radio("ABC", HIDDEN).click()
     assert window.marked() == []
+
+
+def row_backgrounds(window, name):
+    """Each cell's background color in `name`'s row, None where there is none."""
+    row = window.names().index(name)
+    colors = []
+    for column in range(window.table.columnCount()):
+        brush = window.table.item(row, column).data(Qt.ItemDataRole.BackgroundRole)
+        colors.append(brush.color().name() if brush is not None else None)
+    return colors
+
+
+def test_read_and_write_rows_are_tinted_whole(window):
+    read, write = row_tint(READ_ROW_HUE).name(), row_tint(WRITE_ROW_HUE).name()
+    assert read != write
+    assert row_backgrounds(window, "ABC") == [None] * 4  # Hidden keeps the stripes
+    window.radio("ABC", WRITE).click()
+    assert row_backgrounds(window, "ABC") == [write] * 4
+    window.radio("ABC", READ).click()
+    assert row_backgrounds(window, "ABC") == [read] * 4
+    window.radio("AGENTS.md", READ).click()  # a file row, its empty Write cell too
+    assert row_backgrounds(window, "AGENTS.md") == [read] * 4
+    window.hide_all()
+    assert row_backgrounds(window, "ABC") == [None] * 4
+
+
+def test_a_conflict_row_is_not_tinted(window, monkeypatch):
+    states = {"ABC": FolderState("ABC", CONFLICT, detail="mounted from elsewhere")}
+    monkeypatch.setattr(window_module, "read_states", lambda root, share, protected: states)
+    window.refresh(ask=False)
+    assert row_backgrounds(window, "ABC") == [None] * 4
 
 
 def test_apply_sends_one_request_and_refreshes(window, runner):
