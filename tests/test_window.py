@@ -443,7 +443,7 @@ def test_add_a_folder_and_a_file_from_anywhere(window, projects, monkeypatch, di
         window_module.QFileDialog, "getExistingDirectory", lambda *args: folder
     )
     monkeypatch.setattr(
-        window_module.QFileDialog, "getOpenFileName", lambda *args: (file, "")
+        window_module.QFileDialog, "getOpenFileNames", lambda *args: ([file], "")
     )
     window.choose("ABC", READ)
     window.add_folder()
@@ -457,9 +457,47 @@ def test_add_a_folder_and_a_file_from_anywhere(window, projects, monkeypatch, di
     assert load_settings()[0].items[-2:] == (folder, file)
 
 
+def test_several_files_at_once(window, projects, monkeypatch, dialogs):
+    root, _share = projects
+    picked = [
+        elsewhere(projects, "readme.txt"),
+        os.path.join(root, "notes.txt"),
+        os.path.join(root, "AGENTS.md"),          # already on the list
+        os.path.join(root, "link-to-DEF"),        # a symlink
+    ]
+    monkeypatch.setattr(
+        window_module.QFileDialog, "getOpenFileNames", lambda *args: (picked, "")
+    )
+    window.add_file()
+    assert window.names()[-3:] == ["AGENTS.md", "notes.txt", "readme.txt"]
+    title, text = dialogs[-1]
+    assert title == "Crenel — Add" and text.startswith("2 items added. Not added:")
+    assert "already on the list" in text and "symlink" in text
+    assert load_settings()[0].items[-2:] == tuple(picked[:2])
+
+
+def test_two_picks_with_the_same_name_add_only_the_first(window, projects, dialogs):
+    root, _share = projects
+    first, second = os.path.join(root, "notes.txt"), os.path.join(root, "ABC", "notes.txt")
+    with open(second, "w") as handle:
+        handle.write("x")
+    assert window.add_paths([first, second]) == 1
+    assert window.state("notes.txt").path == first
+    assert "named notes.txt is already" in dialogs[-1][1]
+
+
+def test_nothing_added_saves_nothing(window, projects, dialogs):
+    before = load_settings()[0].items
+    assert window.add_paths([elsewhere(projects, "ABC")]) == 0
+    assert not dialogs[-1][1].startswith("0 items")
+    assert load_settings()[0].items == before
+
+
 def test_a_cancelled_picker_adds_nothing(window, monkeypatch):
     monkeypatch.setattr(window_module.QFileDialog, "getExistingDirectory", lambda *args: "")
+    monkeypatch.setattr(window_module.QFileDialog, "getOpenFileNames", lambda *args: ([], ""))
     window.add_folder()
+    window.add_file()
     assert window.names() == ["ABC", "DEF", "ghi", "AGENTS.md"]
 
 

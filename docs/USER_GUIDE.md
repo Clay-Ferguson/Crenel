@@ -77,7 +77,7 @@ Clicking a radio button only *marks* a change. The item's name turns **amber and
 
 The buttons under the list:
 
-- **Add ▾**: put a folder or a file on the list (see [Adding and removing items](#adding-and-removing-items)).
+- **Add ▾**: put a folder, or one or more files, on the list (see [Adding and removing items](#adding-and-removing-items)).
 - **Refresh**: re-read what is shared. If you have marked changes, Crenel asks before throwing them away.
 - **Show Commands**: shows what Apply will do, written as the equivalent `mount` and `umount` commands, folder by folder.
 - **Hide All**: marks every folder and file Hidden. Press Apply to carry it out.
@@ -93,7 +93,7 @@ Changing an already-shared folder, say from Write to Read, takes the share down 
 
 ## Adding and removing items
 
-The list starts out empty. Press **Add ▾** (or use the File menu) and choose **Folder…** or **File…**: GNOME's own picker opens, and what you pick is added to the list, Hidden. It can be anywhere on your disk, as long as:
+The list starts out empty. Press **Add ▾** (or use the File menu) and choose **Folder…** or **Files…**: GNOME's own picker opens, and what you pick is added to the list, Hidden. **Files…** takes several at once (Ctrl- or Shift-click them); folders are added one at a time, since the native folder picker chooses only one. If some of a batch cannot be added, the others are, and one message says which were left out and why. It can be anywhere on your disk, as long as:
 
 - it is a folder or a regular file **you own** (the folders above it can belong to anyone, like `/mnt`);
 - it is not a symlink (add what the link points to instead; symlinked folders *above* it are fine, Crenel stores the real path);

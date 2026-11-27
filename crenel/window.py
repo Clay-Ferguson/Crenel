@@ -30,6 +30,7 @@ Below the list:
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QKeySequence
@@ -148,7 +149,7 @@ APPLY_TIP = "Make the marked changes (asks for your password once)"
 REFRESH_TIP = "Read what is shared right now, dropping changes not yet applied"
 COMMANDS_TIP = "Show what Apply will do, as the equivalent shell commands"
 HIDE_ALL_TIP = "Mark every folder and file Hidden (press Apply to carry it out)"
-ADD_TIP = "Put a folder or a file on the list (it starts out Hidden)"
+ADD_TIP = "Put a folder, or one or more files, on the list (they start out Hidden)"
 DELETE_TIP = "Take {name} off the list (only once it is Hidden; the {kind} itself is untouched)"
 EMPTY_TEXT = "Nothing listed yet: press Add to choose a folder or a file"
 
@@ -263,8 +264,8 @@ class MainWindow(QMainWindow):
         self.add_folder_action = QAction("&Folder…", self)
         self.add_folder_action.setStatusTip("Put a folder on the list")
         self.add_folder_action.triggered.connect(self.add_folder)
-        self.add_file_action = QAction("F&ile…", self)
-        self.add_file_action.setStatusTip("Put a file on the list (shared read-only)")
+        self.add_file_action = QAction("F&iles…", self)
+        self.add_file_action.setStatusTip("Put one or more files on the list (shared read-only)")
         self.add_file_action.triggered.connect(self.add_file)
         self.add_menu = QMenu(self)
         self.add_menu.addAction(self.add_folder_action)
@@ -315,8 +316,8 @@ class MainWindow(QMainWindow):
         add_folder.setStatusTip("Put a folder on the list")
         add_folder.triggered.connect(self.add_folder)
         file_menu.addAction(add_folder)
-        add_file = QAction("Add F&ile…", self)
-        add_file.setStatusTip("Put a file on the list (shared read-only)")
+        add_file = QAction("Add F&iles…", self)
+        add_file.setStatusTip("Put one or more files on the list (shared read-only)")
         add_file.triggered.connect(self.add_file)
         file_menu.addAction(add_file)
         self._menu_add_actions = (add_folder, add_file)
@@ -598,33 +599,58 @@ class MainWindow(QMainWindow):
             self.add_path(chosen)
 
     def add_file(self) -> None:
-        """Pick a file with the native picker and put it on the list."""
+        """Pick one or more files with the native picker and put them on the list.
+
+        GNOME's picker selects several files with Ctrl or Shift. Folders
+        are one at a time: Qt asks a native picker for several only in its
+        file mode.
+        """
         if self.runner.running:
             return
-        chosen, _filter = QFileDialog.getOpenFileName(
-            self, f"{APP_NAME} — Add a file", os.path.expanduser("~")
+        chosen, _filter = QFileDialog.getOpenFileNames(
+            self, f"{APP_NAME} — Add files", os.path.expanduser("~")
         )
         if chosen:
-            self.add_path(chosen)
+            self.add_paths(chosen)
 
     def add_path(self, path: str) -> bool:
         """Put `path` on the list (it starts out Hidden). False if refused."""
+        return self.add_paths([path]) == 1
+
+    def add_paths(self, paths: Iterable[str]) -> int:
+        """Put each of `paths` on the list (Hidden), and say why any were refused.
+
+        Each is checked against the list as it stands with the ones before
+        it added, so two picks with the same name cannot both go on. Returns
+        how many were added.
+        """
         if self.runner.running:
-            return False
+            return 0
         settings = self._editable_settings("Add")
         if settings is None:
-            return False
-        resolved = resolve_item(path)
-        problems = add_problems(resolved, settings)
-        if problems:
-            messages.warning(self, f"{APP_NAME} — Add", "\n\n".join(problems))
-            return False
-        error = save_settings(with_item(settings, resolved))
-        if error:
-            messages.warning(self, f"{APP_NAME} — Add", error)
-            return False
-        self.refresh(ask=False, keep=self._pending_marks())
-        return True
+            return 0
+        added = 0
+        refused: list[str] = []
+        for path in paths:
+            resolved = resolve_item(path)
+            problems = add_problems(resolved, settings)
+            if problems:
+                refused.extend(problems)
+                continue
+            settings = with_item(settings, resolved)
+            added += 1
+        if added:
+            error = save_settings(settings)
+            if error:
+                messages.warning(self, f"{APP_NAME} — Add", error)
+                return 0
+            self.refresh(ask=False, keep=self._pending_marks())
+        if refused:
+            text = "\n\n".join(refused)
+            if added:
+                text = f"{plural(added, 'item')} added. Not added:\n\n{text}"
+            messages.warning(self, f"{APP_NAME} — Add", text)
+        return added
 
     def remove_item(self, name: str) -> bool:
         """Take `name` off the list, if the VM cannot see it. False if refused."""
