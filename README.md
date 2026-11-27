@@ -12,7 +12,7 @@ This application was created primarily for the use case of AI Agents running in 
 
 **Highlights**
 
-- The VM shares one folder; Crenel bind-mounts only the projects you choose into it. Nothing is copied, and edits land in your real project.
+- The VM shares one folder; Crenel bind-mounts only the projects you choose into it. They can live anywhere on your disk: you keep a list of folders (and read-only files, such as an `AGENTS.md`) with **Add ▾** and the delete icons. Nothing is copied, and edits land in your real project.
 - Read-only is enforced by the host kernel. Nothing in the VM, root included, can write through it.
 - Protected names: folders or files you list (`.git` by default) stay read-only in writable projects, so an agent cannot, for example, plant a git hook that runs on your host.
 - Everything is hidden again after a reboot.
@@ -45,7 +45,7 @@ git clone https://github.com/Clay-Ferguson/windowchrome.git
 ./start.sh
 ```
 
-On the first run the settings dialog opens: choose your projects folder and the share folder. Then follow [One-time VM setup](docs/USER_GUIDE.md#one-time-vm-setup) to point the VM at the share folder.
+On the first run the list is empty: press **Add ▾** to put the folders and files you want to share on it (the share folder defaults to `~/vm-share`, under Options ▸ Settings). Then follow [One-time VM setup](docs/USER_GUIDE.md#one-time-vm-setup) to point the VM at the share folder.
 
 ## Installing
 

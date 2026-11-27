@@ -1,4 +1,7 @@
-"""The settings dialog: the two folders and the protected names.
+"""The settings dialog: the share folder and the protected names.
+
+The list of folders and files to share is not edited here: the window's Add
+menu and delete icons do that, and Save keeps the list as it is.
 
 DupFinder's dialog layout: a stack of labelled sections in a QVBoxLayout,
 sized to its contents, with Save and Cancel pinned at the bottom. Adding a
@@ -11,6 +14,7 @@ the helper (see config.py and helper.py for why).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from html import escape
 
 from PyQt6.QtWidgets import (
@@ -51,14 +55,13 @@ SECTION_SPACING = 14
 LABEL_SPACING = 4
 MIN_WIDTH = 640
 
-ROOT_LABEL = "Projects folder (the folders and Markdown files directly inside it are listed):"
 SHARE_LABEL = "VM share folder (point the VM's virtiofs share here):"
 PROTECTED_LABEL = (
-    "Read-only in projects shared Write (one name per line, e.g. .git; "
+    "Read-only in folders shared Write (one name per line, e.g. .git; "
     "a line starting with # is ignored):"
 )
 PROTECTED_TIP = (
-    "Folders or files directly inside each project shared Write that the VM\n"
+    "Folders or files directly inside each folder shared Write that the VM\n"
     "can read but not change, rename, remove or replace. Names only, not\n"
     "paths: list .vscode rather than .vscode/tasks.json. A line starting\n"
     "with # is a comment, kept but ignored: \"# .envrc\" turns .envrc off.\n\n"
@@ -88,7 +91,7 @@ def stray_text(share: str, names: list[str]) -> str:
 
 
 class SettingsDialog(QDialog):
-    """Edit the projects folder, the share folder and the protected names."""
+    """Edit the share folder and the protected names."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -97,6 +100,7 @@ class SettingsDialog(QDialog):
         apply_frame(self)
 
         settings, error = load_settings()
+        self._loaded = settings
 
         self._layout = QVBoxLayout(self)
         self._layout.setSpacing(LABEL_SPACING)
@@ -110,22 +114,16 @@ class SettingsDialog(QDialog):
             warning.setWordWrap(True)
             self._layout.addWidget(warning)
 
-        self.root_edit = self._add_folder(
-            ROOT_LABEL,
-            settings.projects_root,
-            "Choose the projects folder",
-            tooltip="Crenel lists the folders and *.md files directly inside this one.",
-        )
         self.share_edit = self._add_folder(
             SHARE_LABEL,
             settings.share_dir,
             "Choose the VM share folder",
             tooltip=(
-                "Shared projects are mounted in here. Point the VM's virtiofs share\n"
-                "at this folder instead of the projects folder (see the User Guide).\n"
-                "Created if it does not exist. It must not be inside the projects\n"
-                "folder, or contain it, and must hold nothing but empty folders and\n"
-                "Crenel's own shares, since the VM sees everything in it."
+                "Shared folders and files are mounted in here. Point the VM's virtiofs\n"
+                "share at this folder (see the User Guide). Created if it does not\n"
+                "exist. It must not be inside a listed item, or contain one, and must\n"
+                "hold nothing but empty folders and Crenel's own shares, since the VM\n"
+                "sees everything in it."
             ),
         )
 
@@ -201,7 +199,7 @@ class SettingsDialog(QDialog):
             edit.setText(chosen)
 
     def candidate(self) -> Settings:
-        """The settings as the fields stand now.
+        """The settings as the fields stand now, with the list of items as loaded.
 
         The protected names are the non-blank lines, each once, names without
         a trailing "/" and comments as written. Ones that are not plain names
@@ -209,8 +207,8 @@ class SettingsDialog(QDialog):
         """
         lines = (line.strip() for line in self.protected_edit.toPlainText().split("\n"))
         lines = (line if is_comment(line) else line.rstrip("/") for line in lines)
-        return Settings(
-            projects_root=self.root_edit.text().strip(),
+        return replace(
+            self._loaded,
             share_dir=self.share_edit.text().strip(),
             protected=tuple(dict.fromkeys(line for line in lines if line)),
         )

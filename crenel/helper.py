@@ -4,23 +4,31 @@ The window never runs as root. When you press Apply it starts this module
 through `pkexec`, which asks for your password. It sends one JSON request on
 stdin and reads one JSON reply from stdout:
 
-    request  {"protocol": 3, "root": "/home/me/projects", "share": "/home/me/vm-share",
+    request  {"protocol": 4, "share": "/home/me/vm-share",
               "protected": [".git"], "force": false,
-              "changes": [{"name": "ABC", "mode": "write", "kind": "folder"},
-                          {"name": "AGENTS.md", "mode": "read", "kind": "file"}, ...]}
+              "changes": [{"name": "ABC", "path": "/home/me/projects/ABC",
+                           "mode": "write", "kind": "folder"},
+                          {"name": "AGENTS.md", "path": "/home/me/projects/AGENTS.md",
+                           "mode": "read", "kind": "file"},
+                          {"name": "old", "path": null, "mode": "hidden", "kind": "folder"},
+                          ...]}
     reply    {"results": [{"name": "ABC", "mode": "write", "kind": "folder", "ok": true,
                            "busy": false, "error": "", "warning": ""}, ...]}
          or  {"error": "why the request was refused"}
 
 This is Crenel's security boundary, so it trusts nothing it is sent:
 
-- **Paths.** The root and share folders must be absolute, normalized, owned by
-  the caller (`PKEXEC_UID`), contain no symlinks anywhere, and not overlap.
-  Folder names, and the protected names, must be single path components.
-- **Files are read-only Markdown.** A file change (a file directly inside the
-  projects folder, see `shares.py`) must name a non-hidden `*.md` file and
-  can only be hidden or read, never written. Its source must be a regular file owned by
-  the caller, opened without following links like everything else.
+- **Paths.** The share folder must be absolute, normalized, owned by the
+  caller (`PKEXEC_UID`) and contain no symlinks anywhere. Each item to share
+  (`path`) must be absolute and normalized, end in its `name` (a single path
+  component, as are the protected names), not overlap the share folder, go
+  through no symlink, and be a folder (or, for a file, a regular file)
+  owned by the caller. The folders above it may belong to anyone (`/mnt`).
+  Only a change to Hidden may leave `path` out (a name that is no longer
+  on the window's list), and hiding does not need the item to still exist.
+- **Files are read-only.** A file change can only be hidden or read, never
+  written, and its source must be a regular file owned by the caller,
+  opened without following links like everything else.
 - **No symlink races.** Every path is opened one component at a time with
   O_NOFOLLOW, and the mount system calls are given `/proc/self/fd/N`. A link
   swapped in after the checks therefore makes the step fail instead of
@@ -83,14 +91,14 @@ from .shares import (
     expected_protections,
     mounts_under,
     needs_change,
+    overlaps,
     plan_changes,
     read_mountinfo,
     render_step,
-    shareable_file_name,
     valid_name,
 )
 
-PROTOCOL = 3
+PROTOCOL = 4
 
 # More than any real request (a few hundred folders' names), and a bound on
 # what a stray writer to our stdin can make us parse as root.
@@ -100,8 +108,8 @@ MAX_REQUEST_BYTES = 1 << 20
 # folder can be asked for.
 MAX_PROTECTED = 64
 
-# More Markdown files than a projects folder will hold, and a bound on the
-# file mounts one request can make.
+# More files than anyone shares, and a bound on the file mounts one request
+# can make.
 MAX_FILES = 256
 
 # <sys/mount.h>
@@ -144,7 +152,6 @@ class Busy(OSError):
 
 @dataclass(frozen=True)
 class Request:
-    root: str
     share: str
     protected: tuple[str, ...]
     force: bool
@@ -154,20 +161,27 @@ class Request:
 # -- validation ------------------------------------------------------------------
 
 
-def check_folder(path: object, uid: int, what: str) -> str:
-    """`path`, if it is a usable root or share folder for `uid`; else RequestError.
-
-    Every component is lstat()ed, so a symlink anywhere in the path is
-    refused. Crenel's settings dialog resolves the paths it saves, so a real
-    path is always available.
-    """
+def _check_syntax(path: object, what: str) -> str:
+    """`path`, if it is an absolute, normalized path other than "/"; else RequestError."""
     if not isinstance(path, str) or not os.path.isabs(path):
         raise RequestError(f"The {what} must be an absolute path.")
-    if os.path.normpath(path) != path or path == "/" or "\0" in path:
-        raise RequestError(f"The {what} {path!r} is not a normalized folder path.")
+    if os.path.normpath(path) != path or path == "/" or path.startswith("//") or "\0" in path:
+        raise RequestError(f"The {what} {path!r} is not a normalized path.")
+    return path
+
+
+def check_path(path: object, uid: int, what: str, folder: bool = True) -> str:
+    """`path`, if it is a folder (or with `folder` off, a regular file) `uid` owns.
+
+    Every component is lstat()ed, so a symlink anywhere in the path is
+    refused. Only the last component has to be the caller's. Crenel
+    resolves the paths it saves, so a real path is always available.
+    """
+    path = _check_syntax(path, what)
     current = "/"
     info = None
-    for part in path.strip("/").split("/"):
+    parts = path.strip("/").split("/")
+    for index, part in enumerate(parts):
         current = os.path.join(current, part)
         try:
             info = os.lstat(current)
@@ -176,18 +190,22 @@ def check_folder(path: object, uid: int, what: str) -> str:
         if stat.S_ISLNK(info.st_mode):
             raise RequestError(
                 f"The {what} {path} goes through a symlink ({current}). "
-                "Use the folder's real path."
+                "Use its real path."
             )
-        if not stat.S_ISDIR(info.st_mode):
+        last = index == len(parts) - 1
+        if (not last or folder) and not stat.S_ISDIR(info.st_mode):
             raise RequestError(f"The {what} {path} is not a folder ({current}).")
+        if last and not folder and not stat.S_ISREG(info.st_mode):
+            raise RequestError(f"The {what} {path} is not a regular file.")
     assert info is not None
     if info.st_uid != uid:
         raise RequestError(f"The {what} {path} is not owned by you.")
     return path
 
 
-def _inside(child: str, parent: str) -> bool:
-    return child == parent or child.startswith(parent.rstrip("/") + "/")
+def check_folder(path: object, uid: int, what: str) -> str:
+    """`path`, if it is a usable folder for `uid` (see `check_path`); else RequestError."""
+    return check_path(path, uid, what, folder=True)
 
 
 def validate_request(data: object, uid: int) -> Request:
@@ -196,10 +214,7 @@ def validate_request(data: object, uid: int) -> Request:
         raise RequestError("The request is not a JSON object.")
     if data.get("protocol") != PROTOCOL:
         raise RequestError(f"Unsupported request protocol {data.get('protocol')!r}.")
-    root = check_folder(data.get("root"), uid, "projects folder")
     share = check_folder(data.get("share"), uid, "share folder")
-    if _inside(share, root) or _inside(root, share):
-        raise RequestError("The share folder and the projects folder must not contain each other.")
     force = data.get("force")
     if not isinstance(force, bool):
         raise RequestError("force must be true or false.")
@@ -208,7 +223,7 @@ def validate_request(data: object, uid: int) -> Request:
         raise RequestError(f"protected must be a list of at most {MAX_PROTECTED} names.")
     for item in protected:
         if not valid_name(item):
-            raise RequestError(f"{item!r} is not a name directly inside a project.")
+            raise RequestError(f"{item!r} is not a name directly inside a folder.")
     if len(set(protected)) != len(protected):
         raise RequestError("protected lists a name twice.")
     raw = data.get("changes")
@@ -227,8 +242,6 @@ def validate_request(data: object, uid: int) -> Request:
             raise RequestError(f"{name!r} is not a {kind} name.")
         assert isinstance(name, str)
         if kind == FILE:
-            if not shareable_file_name(name):
-                raise RequestError(f"{name} is not a Markdown file that can be shared.")
             if mode not in FILE_MODES:
                 raise RequestError(f"A file can only be {' or '.join(FILE_MODES)}, not {mode!r}.")
             files += 1
@@ -239,8 +252,25 @@ def validate_request(data: object, uid: int) -> Request:
         if name in seen:
             raise RequestError(f"{name} appears twice.")
         seen.add(name)
-        changes.append(Change(name, str(mode), str(kind)))
-    return Request(root, share, tuple(protected), force, tuple(changes))
+        path = _check_path_for(item.get("path"), name, str(mode), str(kind), share, uid)
+        changes.append(Change(name, str(mode), str(kind), path))
+    return Request(share, tuple(protected), force, tuple(changes))
+
+
+def _check_path_for(path: object, name: str, mode: str, kind: str, share: str, uid: int) -> str:
+    """The checked `path` of the change for `name`, "" if it may be and was left out."""
+    if path is None:
+        if mode != HIDDEN:
+            raise RequestError(f"{name} has no path, so it can only be hidden.")
+        return ""
+    path = _check_syntax(path, f"path of {name}")
+    if os.path.basename(path) != name:
+        raise RequestError(f"The path {path} does not end in {name}.")
+    if overlaps(path, share):
+        raise RequestError(f"{path} and the share folder must not contain each other.")
+    if mode != HIDDEN:
+        check_path(path, uid, kind, folder=kind != FILE)
+    return path
 
 
 # -- system calls --------------------------------------------------------------------
@@ -627,7 +657,7 @@ def _run_step(step, request: Request, uid: int, gid: int, stage: str) -> str:
 def _state(request: Request, change: Change) -> FolderState:
     return classify(
         change.name,
-        request.root,
+        change.path,
         request.share,
         read_mountinfo(),
         request.protected,
@@ -744,7 +774,6 @@ def apply_request(request: Request, uid: int, gid: int) -> list[dict]:
     stage = STAGE_DIR
     plans = plan_changes(
         request.changes,
-        request.root,
         request.share,
         request.protected,
         read_mountinfo(),

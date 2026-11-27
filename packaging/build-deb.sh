@@ -243,12 +243,13 @@ Depends: python3 (>= 3.11), python3-pyqt6, python3-yaml, pkexec | policykit-1
 Recommends: qt6-wayland
 Maintainer: $CRENEL_MAINTAINER
 Installed-Size: $INSTALLED_SIZE
-Description: choose which project folders a VM can see
- Crenel lists the folders in your projects folder and lets you make each one
- Hidden, Read or Write for a QEMU/KVM virtual machine. It bind-mounts the
- chosen projects into the one folder the VM's virtiofs share points at, read
- only where you say so, and can keep the folders or files you list
- (such as .git) read-only in writable projects. Changes are applied together after one password prompt.
+Description: choose which folders and files a VM can see
+ Crenel lists the folders and files you add, from anywhere on your disk, and
+ lets you make each one Hidden, Read or Write for a QEMU/KVM virtual machine.
+ It bind-mounts the chosen ones into the one folder the VM's virtiofs share
+ points at, read only where you say so (files always), and can keep the
+ folders or files you name (such as .git) read-only in writable folders.
+ Changes are applied together after one password prompt.
 EOF
 
 # -- build -------------------------------------------------------------------

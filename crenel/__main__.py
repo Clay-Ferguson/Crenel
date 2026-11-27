@@ -39,7 +39,7 @@ def _report_unhandled(kind, value, trace) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="crenel", description="Choose which project folders a VM can see."
+        prog="crenel", description="Choose which folders and files a VM can see."
     )
     parser.parse_args()
 

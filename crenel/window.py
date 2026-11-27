@@ -1,7 +1,10 @@
-"""The window: one row per project or file, with Hidden / Read / Write beside each.
+"""The window: one row per listed folder or file, with Hidden / Read / Write beside each.
 
-The rows are the folders directly under the projects folder, then the
-Markdown files directly in it, which can only be Hidden or Read. Each row's radio
+The rows are the folders on the user's list (`Settings.items`), then the
+files, which can only be Hidden or Read, each sorted by name. Add ▾ puts a
+folder or a file on the list (the native picker), and a row's delete icon
+takes it off, once it is Hidden. Something mounted in the share folder that
+is not on the list still gets a row, which can only be hidden. Each row's radio
 buttons start out showing what the VM can see right now, read from the
 kernel's mount table at startup and on every Refresh. Clicking a radio
 button only *marks* a change: the row turns amber and bold, and nothing
@@ -17,6 +20,7 @@ file and renaming it) is still the old file in the VM. Its row shows as a
 pending change, and Apply shares the new one.
 
 Below the list:
+- Add ▾ adds a folder or a file to the list.
 - Refresh re-reads the mounts (and asks before discarding marked changes).
 - Show Commands previews what Apply will do, as shell commands.
 - Hide All marks every row Hidden.
@@ -25,20 +29,25 @@ Below the list:
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction, QBrush, QColor, QKeySequence
+import os
+
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtGui import QAction, QBrush, QColor, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
     QDialog,
+    QFileDialog,
     QFileIconProvider,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QRadioButton,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -53,7 +62,17 @@ from windowchrome import (
 )
 
 from . import APP_NAME, messages
-from .config import Settings, ensure_share_dir, folder_problems, load_settings
+from .config import (
+    Settings,
+    add_problems,
+    ensure_share_dir,
+    folder_problems,
+    load_settings,
+    resolve_item,
+    save_settings,
+    with_item,
+    without_item,
+)
 from .help import show_user_guide
 from .privilege import HelperRunner
 from .protocol import HelperReply, build_request
@@ -65,6 +84,7 @@ from .shares import (
     HIDDEN,
     MODES,
     READ,
+    UNLISTED,
     WRITE,
     Change,
     FolderState,
@@ -95,12 +115,15 @@ from .style import (
 )
 
 COL_NAME = 0
-MODE_COLUMNS = {HIDDEN: 1, READ: 2, WRITE: 3}
-HEADERS = ("Name", "Hidden", "Read", "Write")
+COL_LOCATION = 1
+MODE_COLUMNS = {HIDDEN: 2, READ: 3, WRITE: 4}
+COL_DELETE = 5
+HEADERS = ("Name", "Location", "Hidden", "Read", "Write", "")
 MODE_IDS = {mode: index for index, mode in enumerate(MODES)}
 
 # Room for a 22px radio indicator plus the item padding, and for the header text.
 RADIO_COLUMN_WIDTH = 110
+DELETE_COLUMN_WIDTH = 48
 ROW_HEIGHT = 44
 
 CONFLICT_MARK = "⚠ "
@@ -124,7 +147,10 @@ MODE_WORDS = {
 APPLY_TIP = "Make the marked changes (asks for your password once)"
 REFRESH_TIP = "Read what is shared right now, dropping changes not yet applied"
 COMMANDS_TIP = "Show what Apply will do, as the equivalent shell commands"
-HIDE_ALL_TIP = "Mark every project and file Hidden (press Apply to carry it out)"
+HIDE_ALL_TIP = "Mark every folder and file Hidden (press Apply to carry it out)"
+ADD_TIP = "Put a folder or a file on the list (it starts out Hidden)"
+DELETE_TIP = "Take {name} off the list (only once it is Hidden; the {kind} itself is untouched)"
+EMPTY_TEXT = "Nothing listed yet: press Add to choose a folder or a file"
 
 
 def printable(text: str) -> str:
@@ -164,7 +190,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         frame = apply_frame(self)
-        self.resize(820, 640 + frame.title_bar.height())
+        self.resize(980, 640 + frame.title_bar.height())
 
         # The runner is a parameter so tests can hand in a fake one: the real
         # one starts pkexec.
@@ -209,17 +235,41 @@ class MainWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         header = self.table.horizontalHeader()
+        # One line per cell, a long Location cut in the middle, so its end
+        # (the "(not found)" note) always shows.
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         header.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(COL_LOCATION, QHeaderView.ResizeMode.Stretch)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         for mode, column in MODE_COLUMNS.items():
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             header.resizeSection(column, RADIO_COLUMN_WIDTH)
             self.table.horizontalHeaderItem(column).setToolTip(MODE_TIPS[mode])
-        self.table.horizontalHeaderItem(COL_NAME).setTextAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
+        header.setSectionResizeMode(COL_DELETE, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(COL_DELETE, DELETE_COLUMN_WIDTH)
+        for column in (COL_NAME, COL_LOCATION):
+            self.table.horizontalHeaderItem(column).setTextAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            )
+        self.table.horizontalHeaderItem(COL_LOCATION).setToolTip("The folder it is in")
+        self.table.cellClicked.connect(self._on_cell_clicked)
         apply_scrollbars(self.table, handle=SCROLLBAR_HANDLE)
         layout.addWidget(self.table, 1)
+        self._delete_icon = QIcon.fromTheme(
+            "user-trash", self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon)
+        )
+
+        self.add_folder_action = QAction("&Folder…", self)
+        self.add_folder_action.setStatusTip("Put a folder on the list")
+        self.add_folder_action.triggered.connect(self.add_folder)
+        self.add_file_action = QAction("F&ile…", self)
+        self.add_file_action.setStatusTip("Put a file on the list (shared read-only)")
+        self.add_file_action.triggered.connect(self.add_file)
+        self.add_menu = QMenu(self)
+        self.add_menu.addAction(self.add_folder_action)
+        self.add_menu.addAction(self.add_file_action)
+        apply_menus(self.add_menu)
 
         self.refresh_button = action_button("Refresh", SECONDARY_BUTTON_BG, CONTROL_BAR_PADDING)
         self.refresh_button.setToolTip(REFRESH_TIP)
@@ -236,7 +286,12 @@ class MainWindow(QMainWindow):
         self.apply_button.setToolTip(APPLY_TIP)
         self.apply_button.clicked.connect(self.apply)
 
+        self.add_button = action_button("Add ▾", SECONDARY_BUTTON_BG, CONTROL_BAR_PADDING)
+        self.add_button.setToolTip(ADD_TIP)
+        self.add_button.clicked.connect(self._show_add_menu)
+
         control_bar = QHBoxLayout()
+        control_bar.addWidget(self.add_button)
         control_bar.addWidget(self.refresh_button)
         control_bar.addWidget(self.commands_button)
         control_bar.addWidget(self.hide_all_button)
@@ -256,6 +311,16 @@ class MainWindow(QMainWindow):
         apply_menus(bar)
 
         file_menu = bar.addMenu("&File")
+        add_folder = QAction("&Add Folder…", self)
+        add_folder.setStatusTip("Put a folder on the list")
+        add_folder.triggered.connect(self.add_folder)
+        file_menu.addAction(add_folder)
+        add_file = QAction("Add F&ile…", self)
+        add_file.setStatusTip("Put a file on the list (shared read-only)")
+        add_file.triggered.connect(self.add_file)
+        file_menu.addAction(add_file)
+        self._menu_add_actions = (add_folder, add_file)
+        file_menu.addSeparator()
         refresh_action = QAction("&Refresh", self)
         refresh_action.setShortcut(QKeySequence.StandardKey.Refresh)
         refresh_action.setStatusTip("Read what is shared right now")
@@ -268,7 +333,7 @@ class MainWindow(QMainWindow):
 
         options = bar.addMenu("&Options")
         self.settings_action = QAction("&Settings", self)
-        self.settings_action.setStatusTip("The projects folder, the share folder, protected names")
+        self.settings_action.setStatusTip("The share folder and the protected names")
         self.settings_action.triggered.connect(self.open_settings)
         options.addAction(self.settings_action)
         guide_action = QAction("&User Guide", self)
@@ -284,7 +349,7 @@ class MainWindow(QMainWindow):
 
     @property
     def problem(self) -> str:
-        """Why no folders are listed (settings missing or wrong), or ""."""
+        """Why nothing is listed (settings missing or wrong), or ""."""
         return self._problem
 
     def refresh(self, ask: bool = True, keep: dict[str, str] | None = None) -> bool:
@@ -325,7 +390,7 @@ class MainWindow(QMainWindow):
         if not problems:
             try:
                 states = read_states(
-                    settings.root_path, settings.share_path, settings.protected_names
+                    settings.items, settings.share_path, settings.protected_names
                 )
                 stray = stray_entries(settings.share_path, read_mountinfo())
             except OSError as exc:
@@ -344,9 +409,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _show_paths(self) -> None:
-        root = self._settings.root_path or "(not set)"
         share = self._settings.share_path or "(not set)"
-        self.paths_label.setText(f"Projects: {root}\nVM share: {share}")
+        self.paths_label.setText(f"VM share: {share}")
 
     # -- the list -------------------------------------------------------------------
 
@@ -366,17 +430,35 @@ class MainWindow(QMainWindow):
             item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             item.setIcon(file_icon if is_file else folder_icon)
             self.table.setItem(row, COL_NAME, item)
+            location = QTableWidgetItem(self._location_text(state))
+            location.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            location.setToolTip(printable(state.path) if state.path else UNLISTED)
+            self.table.setItem(row, COL_LOCATION, location)
             # A blank item under each radio cell (a file row's empty Write
             # cell too), so the row's tint covers all of it.
             for column in MODE_COLUMNS.values():
                 blank = QTableWidgetItem()
                 blank.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 self.table.setItem(row, column, blank)
+            delete = QTableWidgetItem()
+            delete.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            if state.path:
+                delete.setIcon(self._delete_icon)
+                delete.setToolTip(
+                    DELETE_TIP.format(name=printable(name), kind="file" if is_file else "folder")
+                )
+            self.table.setItem(row, COL_DELETE, delete)
             group = QButtonGroup(self)
-            for mode in FILE_MODES if is_file else MODES:
+            if not state.path:
+                modes = (HIDDEN,)  # not on the list: Crenel can only take it down
+            else:
+                modes = FILE_MODES if is_file else MODES
+            for mode in modes:
                 radio = QRadioButton()
                 radio.setToolTip(MODE_TIPS[mode])
                 radio.setAccessibleName(f"{printable(name)}: {mode}")
+                # An item that is gone can still be hidden, and nothing else.
+                radio.setEnabled(mode == HIDDEN or state.exists)
                 apply_radios(radio)
                 group.addButton(radio, MODE_IDS[mode])
                 cell = QWidget()
@@ -391,8 +473,15 @@ class MainWindow(QMainWindow):
             self._sync_radios(name)
             self._paint(name)
 
+    @staticmethod
+    def _location_text(state: FolderState) -> str:
+        if not state.path:
+            return "(not on the list)"
+        parent = printable(os.path.dirname(state.path))
+        return parent if state.exists else f"{parent} (not found)"
+
     def radio(self, name: str, mode: str) -> QRadioButton | None:
-        """The radio button for `name` in `mode`, None for Write on a file (for tests)."""
+        """The radio button for `name` in `mode`, None if the row has none (for tests)."""
         button = self._groups[name].button(MODE_IDS[mode])
         assert button is None or isinstance(button, QRadioButton)
         return button
@@ -445,7 +534,13 @@ class MainWindow(QMainWindow):
             item.setForeground(QBrush(QColor(CONFLICT_FG)))
         else:
             item.setData(Qt.ItemDataRole.ForegroundRole, None)
-        tip = f"Now: {MODE_WORDS[state.mode]}"
+        if state.path:
+            tip = printable(state.path)
+            if not state.exists:
+                tip += "\n(not found, or no longer a plain folder or file)"
+        else:
+            tip = "Not on the list"
+        tip += f"\nNow: {MODE_WORDS[state.mode]}"
         if state.mode != HIDDEN and not state.current:
             tip += " (out of date: the file was replaced on the host)"
         if state.protections:
@@ -467,8 +562,11 @@ class MainWindow(QMainWindow):
 
     def marked(self) -> list[Change]:
         """The changes Apply would make, in list order."""
-        return [Change(name, mode, self._states[name].kind) for name, mode in self._desired.items()
-                if mode is not None and self.is_pending(name)]
+        return [
+            Change(name, mode, self._states[name].kind, self._states[name].path)
+            for name, mode in self._desired.items()
+            if mode is not None and self.is_pending(name)
+        ]
 
     def choose(self, name: str, mode: str) -> None:
         """Mark `name` to become `mode` (what a radio button click does)."""
@@ -479,6 +577,100 @@ class MainWindow(QMainWindow):
         self._sync_radios(name)
         self._paint(name)
         self._update()
+
+    def _pending_marks(self, leaving_out: str = "") -> dict[str, str]:
+        """The marked changes as {name: mode}, to carry across a re-read of the list."""
+        return {c.name: c.mode for c in self.marked() if c.name != leaving_out}
+
+    # -- the list of items --------------------------------------------------------
+
+    def _show_add_menu(self) -> None:
+        self.add_menu.exec(self.add_button.mapToGlobal(QPoint(0, self.add_button.height())))
+
+    def add_folder(self) -> None:
+        """Pick a folder with the native picker and put it on the list."""
+        if self.runner.running:
+            return
+        chosen = QFileDialog.getExistingDirectory(
+            self, f"{APP_NAME} — Add a folder", os.path.expanduser("~")
+        )
+        if chosen:
+            self.add_path(chosen)
+
+    def add_file(self) -> None:
+        """Pick a file with the native picker and put it on the list."""
+        if self.runner.running:
+            return
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self, f"{APP_NAME} — Add a file", os.path.expanduser("~")
+        )
+        if chosen:
+            self.add_path(chosen)
+
+    def add_path(self, path: str) -> bool:
+        """Put `path` on the list (it starts out Hidden). False if refused."""
+        if self.runner.running:
+            return False
+        settings = self._editable_settings("Add")
+        if settings is None:
+            return False
+        resolved = resolve_item(path)
+        problems = add_problems(resolved, settings)
+        if problems:
+            messages.warning(self, f"{APP_NAME} — Add", "\n\n".join(problems))
+            return False
+        error = save_settings(with_item(settings, resolved))
+        if error:
+            messages.warning(self, f"{APP_NAME} — Add", error)
+            return False
+        self.refresh(ask=False, keep=self._pending_marks())
+        return True
+
+    def remove_item(self, name: str) -> bool:
+        """Take `name` off the list, if the VM cannot see it. False if refused."""
+        if self.runner.running or name not in self._states:
+            return False
+        state = self._states[name]
+        if not state.path:
+            return False
+        if state.mode != HIDDEN:
+            messages.warning(
+                self,
+                f"{APP_NAME} — Remove",
+                f"{printable(name)} is {MODE_WORDS[state.mode]} in the VM right now. "
+                "Set it to Hidden and press Apply first, then take it off the list.",
+            )
+            return False
+        settings = self._editable_settings("Remove")
+        if settings is None:
+            return False
+        error = save_settings(without_item(settings, state.path))
+        if error:
+            messages.warning(self, f"{APP_NAME} — Remove", error)
+            return False
+        self.refresh(ask=False, keep=self._pending_marks(leaving_out=name))
+        return True
+
+    def _editable_settings(self, action: str) -> Settings | None:
+        """The config as it is on disk, or None (after saying why) if it cannot be read.
+
+        Saving over a config that could not be read would replace the whole
+        list with just this one change.
+        """
+        settings, error = load_settings()
+        if error:
+            messages.warning(
+                self,
+                f"{APP_NAME} — {action}",
+                f"The config file could not be read, so the list was not changed:\n\n{error}",
+            )
+            return None
+        return settings
+
+    def _on_cell_clicked(self, row: int, column: int) -> None:
+        names = self.names()
+        if column == COL_DELETE and 0 <= row < len(names):
+            self.remove_item(names[row])
 
     def hide_all(self) -> None:
         for name in self._desired:
@@ -495,10 +687,13 @@ class MainWindow(QMainWindow):
         modes = [s.mode for s in self._states.values()]
         read, write, conflicts = modes.count(READ), modes.count(WRITE), modes.count(CONFLICT)
         files = sum(1 for s in self._states.values() if s.kind == FILE)
-        text = plural(len(modes) - files, "project")
-        if files:
-            text += f" · {plural(files, 'file')}"
-        text += f" · {read + write} shared ({write} writable, {read} read-only)"
+        if modes:
+            text = plural(len(modes) - files, "folder")
+            if files:
+                text += f" · {plural(files, 'file')}"
+            text += f" · {read + write} shared ({write} writable, {read} read-only)"
+        else:
+            text = EMPTY_TEXT
         if conflicts:
             text += f" · {conflicts} in conflict"
         if self._stray:
@@ -519,6 +714,9 @@ class MainWindow(QMainWindow):
             not running and any(m != HIDDEN for m in self._desired.values())
         )
         self.refresh_button.setEnabled(not running)
+        self.add_button.setEnabled(not running)
+        for action in (self.add_folder_action, self.add_file_action, *self._menu_add_actions):
+            action.setEnabled(not running)
         self.settings_action.setEnabled(not running)
         self.table.setEnabled(not running)
         if not running:
@@ -534,7 +732,6 @@ class MainWindow(QMainWindow):
         settings = self._settings
         plans = plan_changes(
             changes,
-            settings.root_path,
             settings.share_path,
             settings.protected_names,
             read_mountinfo(),
@@ -596,7 +793,7 @@ class MainWindow(QMainWindow):
                 messages.warning(
                     self,
                     f"{APP_NAME} — share folder not empty",
-                    stray_text(share, stray) + "\n\nHiding projects still works.",
+                    stray_text(share, stray) + "\n\nHiding still works.",
                 )
                 return
         request = build_request(self._settings, changes, force)
@@ -648,8 +845,7 @@ class MainWindow(QMainWindow):
         """`name`'s current state in words, e.g. "writable, protected: .git"."""
         state = self._states.get(name)
         if state is None:
-            # A hidden project or file that no longer exists on the host
-            # drops out of the list altogether.
+            # A hidden row that is not on the list drops out of it altogether.
             return MODE_WORDS[requested]
         text = MODE_WORDS[state.mode]
         if state.mode == WRITE and state.protections:

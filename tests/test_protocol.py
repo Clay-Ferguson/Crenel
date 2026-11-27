@@ -13,16 +13,25 @@ from crenel.shares import Change
 def test_build_and_encode(projects):
     root, share = projects
     protected = (".git", "# off for now", ".envrc")
-    settings = Settings(projects_root=root, share_dir=share, protected=protected)
-    changes = [Change("ABC", "read"), Change("\udcff", "write"), Change("A.md", "read", "file")]
+    settings = Settings(share_dir=share, protected=protected)
+    changes = [
+        Change("ABC", "read", "folder", root + "/ABC"),
+        Change("\udcff", "write", "folder", "/x/\udcff"),
+        Change("A.md", "read", "file", "/elsewhere/A.md"),
+        Change("old", "hidden"),
+    ]
     request = build_request(settings, changes, True)
-    assert request["root"] == root and request["share"] == share
+    assert "root" not in request and request["share"] == share
     assert request["force"] is True and request["protected"] == [".git", ".envrc"]
     assert request["protocol"] == helper.PROTOCOL
     data = encode_request(request)
     assert data.isascii()
     assert json.loads(data)["changes"][1]["name"] == "\udcff"
-    assert [c["kind"] for c in request["changes"]] == ["folder", "folder", "file"]
+    assert [c["kind"] for c in request["changes"]] == ["folder", "folder", "file", "folder"]
+    assert [c["path"] for c in request["changes"]] == [
+        root + "/ABC", "/x/\udcff", "/elsewhere/A.md", None
+    ]
+    assert json.loads(data)["changes"][1]["path"] == "/x/\udcff"
 
 
 def test_results():

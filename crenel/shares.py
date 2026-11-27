@@ -1,9 +1,11 @@
 """What is shared right now, and the steps that change it. Pure Python, no Qt.
 
-Crenel exposes a project to the VM by bind-mounting it into the *share
-folder*, the one folder the VM's virtiofs share points at:
+Crenel exposes a folder (or file) to the VM by bind-mounting it into the
+*share folder*, the one folder the VM's virtiofs share points at. What can be
+shared is the user's own list of absolute paths (`Settings.items`), each
+shared under its own name, which is why no two items may have the same name:
 
-    <projects root>/ABC   --mount --bind-->   <share folder>/ABC
+    /anywhere/on/the/host/ABC   --mount --bind-->   <share folder>/ABC
 
 The kernel's own list of mounts (`/proc/self/mountinfo`) is therefore the
 whole of Crenel's state. There is no database to drift out of step, and a
@@ -32,14 +34,14 @@ into the share folder, which gives it a link group of its own, and the VM's
 copy arrives finished. A change to an existing share is a fresh re-share,
 never an in-place remount, because a remount would never reach the VM.
 
-**Files.** The Markdown files directly inside the projects folder (an
-`AGENTS.md` that agents look for in a project's parent folder) are listed
-after the projects, each Hidden or Read, never Write. A shared one is built
-the same way, so the VM sees `<share folder>/AGENTS.md` beside the projects.
-A file bind mount holds on to the file itself (its inode), so a host editor
-that saves by writing a new file and renaming it over the old one leaves the
-VM with the old text. `classify` notices (`FolderState.current`), and the
-change shows as pending until Apply shares the new file.
+**Files.** The files on the list (an `AGENTS.md` that agents look for in a
+project's parent folder, say) are listed after the folders, each Hidden or
+Read, never Write. A shared one is built the same way, so the VM sees
+`<share folder>/AGENTS.md` beside the folders. A file bind mount holds on to
+the file itself (its inode), so a host editor that saves by writing a new
+file and renaming it over the old one leaves the VM with the old text.
+`classify` notices (`FolderState.current`), and the change shows as pending
+until Apply shares the new file.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ import re
 import shlex
 import stat
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # -- modes --------------------------------------------------------------------
 
@@ -60,14 +62,10 @@ MODES = (HIDDEN, READ, WRITE)
 # The only modes a file can have: a shared file is never writable.
 FILE_MODES = (HIDDEN, READ)
 
-# What a row is: a project folder, or one of the Markdown files directly
-# inside the projects folder.
+# What a row is: a folder, or a file (which is only ever shared read-only).
 FOLDER = "folder"
 FILE = "file"
 KINDS = (FOLDER, FILE)
-
-# The only files that can be shared: Markdown.
-FILE_SUFFIX = ".md"
 
 # Not a mode anyone can choose. It is what a folder is when something is
 # mounted at its place in the share folder that Crenel would not have put
@@ -153,42 +151,33 @@ def mounts_under(entries: Iterable[MountEntry], path: str) -> list[MountEntry]:
 # -- the filesystem --------------------------------------------------------------
 
 
-def list_projects(root: str) -> list[str]:
-    """The folders directly under `root`, sorted, without recursing.
+def item_name(path: str) -> str:
+    """The name a listed item is shared under: its last path component."""
+    return os.path.basename(path.rstrip("/"))
 
-    Symlinks are left out (a link is not a project, and the helper refuses
-    them anyway), and so are dot-folders, which hold tool state rather than
-    projects. A missing or unreadable root lists nothing.
+
+def item_kind(path: str) -> str | None:
+    """FOLDER or FILE for what is at `path` (not following a final symlink), else None.
+
+    None means it is gone, or is something that cannot be shared (a
+    symlink, a device, a socket).
     """
-    try:
-        with os.scandir(root) as listing:
-            names = [
-                entry.name
-                for entry in listing
-                if entry.is_dir(follow_symlinks=False) and not entry.name.startswith(".")
-            ]
-    except OSError:
-        return []
-    return sorted(names, key=str.casefold)
+    mode = _lstat_mode(path)
+    if mode is None:
+        return None
+    if stat.S_ISDIR(mode):
+        return FOLDER
+    if stat.S_ISREG(mode):
+        return FILE
+    return None
 
 
-def list_project_files(root: str) -> list[str]:
-    """The files directly under `root` that can be shared, sorted.
+def overlaps(first: str, second: str) -> bool:
+    """Whether one of two normalized absolute paths is, or is inside, the other."""
+    def inside(child: str, parent: str) -> bool:
+        return child == parent or child.startswith(parent.rstrip("/") + "/")
 
-    Regular files only, named `*.md` (any case) and not hidden: a symlink is
-    left out, since its target could be anything, and so is a dotfile. A
-    missing or unreadable root lists nothing.
-    """
-    try:
-        with os.scandir(root) as listing:
-            names = [
-                entry.name
-                for entry in listing
-                if entry.is_file(follow_symlinks=False) and shareable_file_name(entry.name)
-            ]
-    except OSError:
-        return []
-    return sorted(names, key=str.casefold)
+    return inside(first, second) or inside(second, first)
 
 
 def stray_entries(share: str, entries: Sequence[MountEntry]) -> list[str]:
@@ -229,7 +218,8 @@ def stray_entries(share: str, entries: Sequence[MountEntry]) -> list[str]:
 def valid_name(name: object) -> bool:
     """Whether `name` is one plain path component: no "/", no NUL, not "." or "..".
 
-    The rule for a project's name and for a protected name alike.
+    The rule for an item's name (what it is called in the share folder) and
+    for a protected name alike.
     """
     return (
         isinstance(name, str)
@@ -237,17 +227,6 @@ def valid_name(name: object) -> bool:
         and "/" not in name
         and "\0" not in name
         and name not in (".", "..")
-    )
-
-
-def shareable_file_name(name: object) -> bool:
-    """Whether `name` is a file that may be shared: a plain, non-hidden name
-    ending in `.md` (any case)."""
-    return (
-        valid_name(name)
-        and isinstance(name, str)
-        and not name.startswith(".")
-        and name.casefold().endswith(FILE_SUFFIX)
     )
 
 
@@ -288,14 +267,18 @@ def same_dir(first: str, second: str) -> bool:
 
 @dataclass(frozen=True)
 class FolderState:
-    """What the VM can see of one project, or (`kind` FILE) one file, right now.
+    """What the VM can see of one folder, or (`kind` FILE) one file, right now.
 
     `protections` are the read-only protected names mounted in place (sorted),
-    and `targets` the ones on the list that this project has; a file has
+    and `targets` the ones on the list that this folder has; a file has
     neither. `detail` explains a CONFLICT and is empty otherwise. `current`
-    says whether a shared file is still the file in the projects folder: it
-    is not once that file has been replaced (saved by writing a new file and
+    says whether a shared file is still the file at its listed path: it is
+    not once that file has been replaced (saved by writing a new file and
     renaming it) or deleted, and the VM then still sees the old one.
+
+    `path` is the item's listed path, or "" for something mounted in the
+    share folder that is not on the list (which can only be hidden).
+    `exists` says whether a plain folder or file of `kind` is at `path`.
     """
 
     name: str
@@ -305,11 +288,17 @@ class FolderState:
     detail: str = ""
     kind: str = FOLDER
     current: bool = True
+    path: str = ""
+    exists: bool = True
+
+
+# Why a row that is not on the list shows up at all.
+UNLISTED = "Shared, but not on Crenel's list: it can only be hidden."
 
 
 def classify(
     name: str,
-    root: str,
+    source: str,
     share: str,
     entries: Sequence[MountEntry],
     protected: Sequence[str],
@@ -320,17 +309,37 @@ def classify(
 ) -> FolderState:
     """Work out `name`'s mode from the mounts at and below `<share>/<name>`.
 
-    A mount inside the project counts as a protection if it is a read-only
-    bind of something directly inside the project onto itself, whether or
+    `source` is the item's listed path, the one that should be mounted
+    there, or "" for a name that is not on the list: mounted, that is a
+    CONFLICT, since Crenel cannot tell what it is.
+
+    A mount inside the folder counts as a protection if it is a read-only
+    bind of something directly inside the folder onto itself, whether or
     not that name is on the `protected` list right now. One left over from
     an older list then shows as a change to apply, not as a conflict.
 
     A file is HIDDEN, READ (one read-only mount, `current` or not) or a
     CONFLICT.
     """
+    state = _classify(name, source, share, entries, protected, kind, is_same_dir, targets)
+    return replace(state, path=source)
+
+
+def _classify(
+    name: str,
+    source: str,
+    share: str,
+    entries: Sequence[MountEntry],
+    protected: Sequence[str],
+    kind: str,
+    is_same_dir: Callable[[str, str], bool],
+    targets: Callable[[str, Sequence[str]], tuple[str, ...]],
+) -> FolderState:
     destination = os.path.join(share, name)
-    source = os.path.join(root, name)
     under = mounts_under(entries, destination)
+    if not source:
+        mode = CONFLICT if under else HIDDEN
+        return FolderState(name, mode, detail=UNLISTED if under else "", kind=kind)
     if kind == FILE:
         if not under:
             return FolderState(name, HIDDEN, kind=FILE)
@@ -355,7 +364,7 @@ def classify(
         return FolderState(name, CONFLICT, targets=found_targets, detail=detail)
 
     if not main:
-        return conflict(f"Something is mounted inside {destination}, but not the project.")
+        return conflict(f"Something is mounted inside {destination}, but not the folder.")
     if len(main) > 1:
         return conflict(f"{len(main)} mounts are stacked on {destination}.")
     if not is_same_dir(destination, source):
@@ -370,7 +379,7 @@ def classify(
             or relative in protections
             or not is_same_dir(entry.mount_point, os.path.join(source, relative))
         ):
-            return conflict(f"Unexpected mount inside the project: {entry.mount_point}")
+            return conflict(f"Unexpected mount inside the folder: {entry.mount_point}")
         protections.append(relative)
     mode = READ if main[0].read_only else WRITE
     return FolderState(name, mode, tuple(sorted(protections)), found_targets)
@@ -391,24 +400,40 @@ def _is_file(path: str) -> bool:
     return mode is not None and stat.S_ISREG(mode)
 
 
-def read_states(root: str, share: str, protected: Sequence[str]) -> dict[str, FolderState]:
-    """Every row's state, by name: the projects, then the files.
+def read_states(
+    items: Sequence[str], share: str, protected: Sequence[str]
+) -> dict[str, FolderState]:
+    """Every row's state, by name: the folders, then the files.
 
-    The names are the folders and shareable files under `root` plus anything
-    mounted directly under `share` (a file if a file is mounted there). One
-    that has been renamed or deleted while it was shared then still shows
-    up, to be hidden. Each group is sorted by name.
+    The rows are the listed `items` (absolute paths, each shown under its
+    last component; a second item with a name already taken is skipped),
+    plus anything mounted directly under `share` that is not on the list,
+    so it can still be hidden. An item that is gone (or is now a symlink)
+    keeps its row, with `exists` False, its kind taken from what is mounted
+    for it, if anything. Each group is sorted by name.
     """
     entries = read_mountinfo()
-    kinds = dict.fromkeys(list_projects(root), FOLDER)
-    kinds.update(dict.fromkeys(list_project_files(root), FILE))
+    rows: dict[str, tuple[str, str, bool]] = {}
+    for path in items:
+        name = item_name(path)
+        if not valid_name(name) or name in rows:
+            continue
+        kind = item_kind(path)
+        exists = kind is not None
+        if kind is None:
+            kind = FILE if _is_file(os.path.join(share, name)) else FOLDER
+        rows[name] = (path, kind, exists)
     for name in _mounted_names(share, entries):
-        kinds[name] = FILE if _is_file(os.path.join(share, name)) else FOLDER
-    ordered = sorted(kinds, key=lambda n: (kinds[n] == FILE, n.casefold()))
-    return {
-        name: classify(name, root, share, entries, protected, kind=kinds[name])
-        for name in ordered
-    }
+        if name not in rows:
+            kind = FILE if _is_file(os.path.join(share, name)) else FOLDER
+            rows[name] = ("", kind, False)
+    ordered = sorted(rows, key=lambda n: (rows[n][1] == FILE, n.casefold(), n))
+    states = {}
+    for name in ordered:
+        path, kind, exists = rows[name]
+        state = classify(name, path, share, entries, protected, kind=kind)
+        states[name] = replace(state, exists=exists)
+    return states
 
 
 def expected_protections(mode: str, targets: Sequence[str]) -> tuple[str, ...]:
@@ -450,11 +475,16 @@ class Step:
 
 @dataclass(frozen=True)
 class Change:
-    """One folder (or, with `kind` FILE, one file) Apply is asked to put into `mode`."""
+    """One folder (or, with `kind` FILE, one file) Apply is asked to put into `mode`.
+
+    `path` is the item's listed path, shared as `<share>/<name>`. It is ""
+    only for a name not on the list, which can only be hidden.
+    """
 
     name: str
     mode: str
     kind: str = FOLDER
+    path: str = ""
 
 
 @dataclass
@@ -476,7 +506,6 @@ def _deepest_first(entries: Sequence[MountEntry]) -> list[MountEntry]:
 
 def plan_share(
     change: Change,
-    root: str,
     share: str,
     protected: Sequence[str],
     entries: Sequence[MountEntry],
@@ -492,12 +521,12 @@ def plan_share(
     point. Read and Write then build the share complete in the scratch spot
     and move it into the share folder, so the VM never sees it half-made. See
     the module docstring for why a share is never adjusted in place. A file
-    gets no protections.
+    gets no protections. Only Hidden can do without `change.path`.
     """
     is_file = change.kind == FILE
     bind, make, remove = (BIND_FILE, MKFILE, UNLINK) if is_file else (BIND, MKDIR, RMDIR)
     destination = os.path.join(share, change.name)
-    source = os.path.join(root, change.name)
+    source = change.path
     staged = os.path.join(stage, change.name)
     plan = FolderPlan(change)
     steps = plan.steps
@@ -509,13 +538,16 @@ def plan_share(
         steps.append(Step(remove, destination))
         return plan
 
+    if not source:
+        raise ValueError(f"{change.name} is not on the list, so it can only be hidden")
     steps.append(Step(bind, staged, source))
     steps.append(Step(PRIVATE, staged))
     if change.mode == READ:
         steps.append(Step(READONLY, staged))
     if not is_file:
         state = classify(
-            change.name, root, share, entries, protected, is_same_dir=is_same_dir, targets=targets
+            change.name, source, share, entries, protected,
+            is_same_dir=is_same_dir, targets=targets,
         )
         for relative in expected_protections(change.mode, state.targets):
             path = os.path.join(staged, relative)
@@ -528,7 +560,6 @@ def plan_share(
 
 def plan_changes(
     changes: Iterable[Change],
-    root: str,
     share: str,
     protected: Sequence[str],
     entries: Sequence[MountEntry],
@@ -537,7 +568,7 @@ def plan_changes(
     **probes,
 ) -> list[FolderPlan]:
     """`plan_share` for every change, in the order given."""
-    return [plan_share(c, root, share, protected, entries, stage=stage, **probes) for c in changes]
+    return [plan_share(c, share, protected, entries, stage=stage, **probes) for c in changes]
 
 
 def stage_setup_commands(stage: str = STAGE_DIR) -> list[str]:

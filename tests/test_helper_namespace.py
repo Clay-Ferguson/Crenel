@@ -77,11 +77,26 @@ def ask_vm(kind, path):
     vm.stdin.flush()
     return vm.stdout.readline().strip()
 
+extra = []  # items from outside the projects folder, listed once used
+
+def listed():
+    # The window's list: everything in the projects folder, then `extra`.
+    names = sorted(n for n in os.listdir(root) if not n.startswith("."))
+    return [os.path.join(root, n) for n in names] + extra
+
 def run(changes, force=False, protected=(".git",)):
-    request = {"protocol": 3, "root": root, "share": share, "protected": list(protected),
-               "force": force,
-               "changes": [{"name": c[0], "mode": c[1], "kind": c[2] if len(c) > 2 else "folder"}
-                           for c in changes]}
+    # A change is [name, mode, kind?, path?]: the path is <root>/<name> unless given
+    # (null for a name not on the list).
+    request_changes = []
+    for c in changes:
+        path = c[3] if len(c) > 3 else os.path.join(root, c[0])
+        if path and not path.startswith(root + "/") and path not in extra:
+            extra.append(path)
+        request_changes.append(
+            {"name": c[0], "path": path, "mode": c[1], "kind": c[2] if len(c) > 2 else "folder"}
+        )
+    request = {"protocol": 4, "share": share, "protected": list(protected),
+               "force": force, "changes": request_changes}
     sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))
     buffer = io.StringIO()
     real, sys.stdout = sys.stdout, buffer
@@ -90,7 +105,7 @@ def run(changes, force=False, protected=(".git",)):
     finally:
         sys.stdout = real
     reply = json.loads(buffer.getvalue())
-    rows = shares.read_states(root, share, list(protected))
+    rows = shares.read_states(listed(), share, list(protected))
     states = {
         n: [s.mode, list(s.protections)] for n, s in rows.items() if s.kind == shares.FOLDER
     }
@@ -125,7 +140,7 @@ for op in script:
         out.append(ask_vm("l", share).split())
     elif kind == "vm_cat":
         out.append(json.loads(ask_vm("c", os.path.join(share, op[1]))))
-    elif kind == "edit":              # rewrite a file in the projects folder in place
+    elif kind == "edit":              # rewrite a file in place
         with open(os.path.join(root, op[1]), "w") as handle:
             handle.write(op[2])
         out.append(True)
@@ -308,16 +323,15 @@ def test_the_scratch_spot_is_cleaned_up(projects):
 def test_a_symlinked_project_is_refused(projects):
     root, share = projects
     out = drive(root, share, [["apply", [["link-to-DEF", "read"]], {}], ["listdir"]])
-    result = out[0]["reply"]["results"][0]
-    assert not result["ok"]
-    assert "link-to-DEF" not in out[0]["states"]
+    assert out[0]["code"] == 2 and "symlink" in out[0]["reply"]["error"]
+    assert out[0]["states"]["link-to-DEF"][0] == "hidden"
     assert out[0]["states"]["DEF"][0] == "hidden"
     assert out[1] == []
 
 
 def test_a_bad_request_changes_nothing(projects):
     root, share = projects
-    out = drive(root, share, [["apply", [["../etc", "read"]], {}], ["listdir"]])
+    out = drive(root, share, [["apply", [["../etc", "read", "folder", "/etc"]], {}], ["listdir"]])
     assert out[0]["code"] == 2 and "folder name" in out[0]["reply"]["error"]
     assert out[1] == []
 
@@ -337,9 +351,56 @@ def test_a_git_file_is_protected_too(projects):
     assert out[1:] == [False, False, True]
 
 
-# -- the projects folder's Markdown files ---------------------------------------------
+def test_an_item_from_another_folder(projects):
+    root, share = projects
+    elsewhere = os.path.join(os.path.dirname(root), "elsewhere")
+    xyz, notes = os.path.join(elsewhere, "xyz"), os.path.join(elsewhere, "readme.txt")
+    out = drive(root, share, [
+        ["apply", [["xyz", "write", "folder", xyz], ["readme.txt", "read", "file", notes]], {}],
+        ["vm", "xyz/new-file"],
+        ["vm_cat", "readme.txt"],
+        ["vm", "readme.txt"],
+        ["vm_list"],
+        ["apply", [["xyz", "hidden", "folder", xyz], ["readme.txt", "hidden", "file", notes]], {}],
+        ["listdir"],
+    ])
+    assert all(r["ok"] for r in out[0]["reply"]["results"])
+    assert out[0]["states"]["xyz"] == ["write", []]
+    assert out[0]["files"]["readme.txt"] == ["read", True]
+    assert out[1] is True and os.path.exists(os.path.join(xyz, "new-file"))
+    assert out[2] == "plain text\n" and out[3] is False  # any file, but read-only
+    assert out[4] == ["readme.txt", "xyz"]
+    assert out[5]["states"]["xyz"][0] == "hidden" and out[6] == []
 
-AGENTS = "# Notes to agents\n"  # what conftest's projects folder holds
+
+def test_a_name_not_on_the_list_can_be_hidden(projects):
+    root, share = projects
+    out = drive(root, share, [
+        ["apply", [["DEF", "write"]], {}],
+        ["apply", [["DEF", "hidden", "folder", None]], {}],
+        ["apply", [["DEF", "read", "folder", None]], {}],
+        ["listdir"],
+    ])
+    assert out[1]["reply"]["results"][0]["ok"]
+    assert out[1]["states"]["DEF"][0] == "hidden"
+    assert out[2]["code"] == 2 and "only be hidden" in out[2]["reply"]["error"]
+    assert out[3] == []
+
+
+def test_an_item_overlapping_the_share_folder_is_refused(projects):
+    root, share = projects
+    base = os.path.dirname(share)
+    out = drive(root, share, [
+        ["apply", [[os.path.basename(base), "read", "folder", base]], {}],
+        ["listdir"],
+    ])
+    assert out[0]["code"] == 2 and "contain each other" in out[0]["reply"]["error"]
+    assert out[1] == []
+
+
+# -- files ---------------------------------------------------------------------------
+
+AGENTS = "# Notes to agents\n"  # what conftest's AGENTS.md holds
 
 
 def test_a_file_is_read_only_in_the_vm(projects):
@@ -358,7 +419,7 @@ def test_a_file_is_read_only_in_the_vm(projects):
     ])
     assert out[0]["reply"]["results"][0]["ok"]
     assert out[0]["files"]["AGENTS.md"] == ["read", True]
-    assert "AGENTS.md" not in out[0]["states"]  # a file row, not a project row
+    assert "AGENTS.md" not in out[0]["states"]  # a file row, not a folder row
     assert out[1] == AGENTS
     assert out[2:6] == [False, False, False, True]  # VM, share: no; your own file: yes
     assert out[6] == ["AGENTS.md"]
@@ -396,7 +457,7 @@ def test_hiding_a_file_leaves_nothing_behind(projects):
     assert out[2] == ["DEF"] and out[3] == ["DEF"]
 
 
-def test_only_real_markdown_files_are_shared(projects):
+def test_a_file_is_never_writable_and_never_a_link(projects):
     root, share = projects
     os.symlink(os.path.join(root, "AGENTS.md"), os.path.join(root, "LINK.md"))
     out = drive(root, share, [
@@ -404,8 +465,10 @@ def test_only_real_markdown_files_are_shared(projects):
         ["apply", [["AGENTS.md", "write", "file"]], {}],
         ["apply", [["LINK.md", "read", "file"]], {}],
         ["listdir"],
+        ["vm", "notes.txt"],
     ])
-    assert out[0]["code"] == 2 and "Markdown" in out[0]["reply"]["error"]
+    assert out[0]["reply"]["results"][0]["ok"]  # any file, not just Markdown
     assert out[1]["code"] == 2 and "only be hidden or read" in out[1]["reply"]["error"]
-    assert not out[2]["reply"]["results"][0]["ok"]
-    assert out[3] == []
+    assert out[2]["code"] == 2 and "symlink" in out[2]["reply"]["error"]
+    assert out[3] == ["notes.txt"]
+    assert out[4] is False

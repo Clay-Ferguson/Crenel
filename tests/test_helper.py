@@ -40,14 +40,17 @@ from crenel.shares import (
 UID = os.getuid()
 
 
+def change(root, name, mode, kind="folder", path=""):
+    return {"name": name, "path": path or os.path.join(root, name), "mode": mode, "kind": kind}
+
+
 def request(root, share, **overrides):
     data = {
-        "protocol": 3,
-        "root": root,
+        "protocol": 4,
         "share": share,
         "protected": [".git"],
         "force": False,
-        "changes": [{"name": "ABC", "mode": "write", "kind": "folder"}],
+        "changes": [change(root, "ABC", "write")],
     }
     data.update(overrides)
     return data
@@ -63,7 +66,8 @@ def folders(projects):
 def test_a_good_request(folders):
     root, share = folders
     parsed = validate_request(request(root, share), UID)
-    assert parsed.root == root and parsed.changes[0].name == "ABC"
+    assert parsed.share == share
+    assert parsed.changes[0].name == "ABC" and parsed.changes[0].path == root + "/ABC"
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "a/b", "x\0y", "n" * 256, 7, None])
@@ -81,39 +85,76 @@ def refused(data, uid=UID):
     return str(caught.value)
 
 
-def test_refuses_relative_unnormalized_and_symlinked_paths(folders, tmp_path):
+def test_refuses_a_bad_share_folder(folders, tmp_path):
     root, share = folders
-    assert "absolute" in refused(request("projects", share))
-    assert "normalized" in refused(request(root + "/", share))
-    assert "normalized" in refused(request(root + "/../projects", share))
-    os.symlink(root, tmp_path / "link")
-    assert "symlink" in refused(request(str(tmp_path / "link"), share))
-
-
-def test_refuses_folders_owned_by_someone_else(folders):
-    root, share = folders
+    assert "absolute" in refused(request(root, "vm-share"))
+    assert "normalized" in refused(request(root, share + "/"))
+    assert "normalized" in refused(request(root, share + "/../vm-share"))
+    os.symlink(share, tmp_path / "link")
+    assert "symlink" in refused(request(root, str(tmp_path / "link")))
     assert "not owned by you" in refused(request(root, share), uid=UID + 1)
 
 
-def test_refuses_overlapping_folders(folders):
+def test_refuses_bad_item_paths(folders, tmp_path):
+    root, share = folders
+
+    def paths(path, name="ABC", mode="read", kind="folder"):
+        return request(root, share, changes=[change(root, name, mode, kind, path)])
+
+    assert "absolute" in refused(paths("projects/ABC"))
+    assert "normalized" in refused(paths(root + "/./ABC"))
+    assert "normalized" in refused(paths(root + "/ABC/"))
+    assert "does not end in" in refused(paths(root + "/DEF"))
+    os.symlink(root, tmp_path / "link")
+    assert "symlink" in refused(paths(str(tmp_path / "link" / "ABC")))
+    assert "symlink" in refused(paths(root + "/link-to-DEF", "link-to-DEF"))
+    assert "cannot be used" in refused(paths(root + "/missing", "missing"))
+    assert "not a folder" in refused(paths(root + "/AGENTS.md", "AGENTS.md"))
+    assert "not a regular file" in refused(paths(root + "/ABC", kind="file"))
+    os.mkdir(os.path.join(share, "inner"))
+    assert "contain each other" in refused(paths(share + "/inner", "inner"))
+    above = os.path.dirname(share)
+    assert "contain each other" in refused(paths(above, os.path.basename(above)))
+
+
+def test_an_item_must_be_yours_but_the_folders_above_it_need_not_be(folders):
     root, _share = folders
-    inner = os.path.join(root, "ABC")
-    assert "contain each other" in refused(request(root, inner))
-    assert "contain each other" in refused(request(root, root))
+    with pytest.raises(RequestError, match="not owned by you"):
+        helper.check_path(root + "/ABC", UID + 1, "folder")
+    with pytest.raises(RequestError, match="not owned by you"):
+        helper.check_path(root + "/AGENTS.md", UID + 1, "file", folder=False)
+    # The folders above it (/, /tmp...) belong to root, and that is fine.
+    assert helper.check_path(root + "/ABC", UID, "folder") == root + "/ABC"
+
+
+def test_hiding_needs_no_path_and_no_item(folders):
+    root, share = folders
+    gone = change(root, "gone", "hidden")
+    unlisted = {"name": "old", "path": None, "mode": "hidden", "kind": "folder"}
+    parsed = validate_request(request(root, share, changes=[gone, unlisted]), UID)
+    assert [(c.name, c.path) for c in parsed.changes] == [("gone", root + "/gone"), ("old", "")]
+    for mode in ("read", "write"):
+        no_path = {"name": "old", "path": None, "mode": mode, "kind": "folder"}
+        assert "only be hidden" in refused(request(root, share, changes=[no_path]))
+    # Hidden still checks the path's form.
+    assert "does not end in" in refused(
+        request(root, share, changes=[change(root, "gone", "hidden", path=root + "/other")])
+    )
 
 
 def test_refuses_bad_changes(folders):
     root, share = folders
-    def change(name, mode, kind="folder"):
-        return {"name": name, "mode": mode, "kind": kind}
 
-    assert "folder name" in refused(request(root, share, changes=[change("..", "read")]))
-    assert "one of" in refused(request(root, share, changes=[change("ABC", "admin")]))
-    assert "one of" in refused(request(root, share, changes=[change("ABC", "read", "disk")]))
-    assert "one of" in refused(request(root, share, changes=[{"name": "ABC", "mode": "read"}]))
-    twice = [change("ABC", "read"), change("ABC", "write")]
-    assert "twice" in refused(request(root, share, changes=twice))
-    assert "protocol" in refused(request(root, share, protocol=99))
+    def with_changes(*items):
+        return request(root, share, changes=list(items))
+
+    assert "folder name" in refused(with_changes(change(root, "..", "read", path=root)))
+    assert "one of" in refused(with_changes(change(root, "ABC", "admin")))
+    assert "one of" in refused(with_changes(change(root, "ABC", "read", "disk")))
+    assert "one of" in refused(with_changes({"name": "ABC", "mode": "read"}))
+    twice = [change(root, "ABC", "read"), change(root, "ABC", "write")]
+    assert "twice" in refused(with_changes(*twice))
+    assert "protocol" in refused(request(root, share, protocol=3))
     assert "true or false" in refused(request(root, share, force="yes"))
     assert "JSON object" in refused([])
 
@@ -122,21 +163,18 @@ def test_file_changes(folders):
     root, share = folders
 
     def files(*items):
-        return request(root, share, changes=[
-            {"name": name, "mode": mode, "kind": kind} for name, mode, kind in items
-        ])
+        return request(root, share, changes=[change(root, *item) for item in items])
 
     parsed = validate_request(files(("AGENTS.md", "read", "file"), ("ABC", "write", "folder")), UID)
     assert [(c.name, c.mode, c.kind) for c in parsed.changes] == [
         ("AGENTS.md", "read", "file"), ("ABC", "write", "folder"),
     ]
-    assert validate_request(files(("a.MD", "hidden", "file")), UID).changes[0].mode == "hidden"
-    for bad in ("notes.txt", ".hidden.md", ".md"):
-        assert "Markdown" in refused(files((bad, "read", "file")))
-    assert "file name" in refused(files(("a/b.md", "read", "file")))
+    # Any regular file can be shared, read-only.
+    assert validate_request(files(("notes.txt", "read", "file")), UID).changes[0].kind == "file"
     assert "only be hidden or read" in refused(files(("AGENTS.md", "write", "file")))
-    assert "twice" in refused(files(("x.md", "read", "file"), ("x.md", "read", "folder")))
-    many = [(f"n{i}.md", "read", "file") for i in range(helper.MAX_FILES + 1)]
+    assert "only be hidden or read" in refused(files(("notes.txt", "write", "file")))
+    assert "twice" in refused(files(("x.md", "hidden", "file"), ("x.md", "hidden", "folder")))
+    many = [(f"n{i}.md", "hidden", "file") for i in range(helper.MAX_FILES + 1)]
     assert "At most" in refused(files(*many))
 
 
@@ -155,6 +193,7 @@ def test_the_protected_names(folders):
     root, share = folders
     names = [".git", ".envrc", "My Notes"]
     assert validate_request(request(root, share, protected=names), UID).protected == tuple(names)
+    assert "directly inside a folder" in refused(request(root, share, protected=["a/b"]))
     assert validate_request(request(root, share, protected=[]), UID).protected == ()
     assert "list" in refused(request(root, share, protected=".git"))
     assert "list" in refused(request(root, share, protected=None))

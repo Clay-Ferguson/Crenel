@@ -24,10 +24,12 @@ from crenel.protocol import HelperReply  # noqa: E402
 
 @pytest.fixture
 def projects(tmp_path):
-    """A projects folder with three projects (one a git repo), an AGENTS.md, and a share folder.
+    """A folder of three projects (one a git repo) and an AGENTS.md, and a share folder.
 
     Returns (root, share) as real paths. The share folder does not exist
-    yet: Crenel creates it.
+    yet: Crenel creates it. `elsewhere/` beside them holds a folder `xyz`,
+    a file `readme.txt` and a second `ABC`, for adding items from a folder
+    of their own.
     """
     root = tmp_path / "projects"
     for name in ("ABC", "DEF", "ghi"):
@@ -38,12 +40,21 @@ def projects(tmp_path):
     (root / "notes.txt").write_text("not a project")
     (root / "AGENTS.md").write_text("# Notes to agents\n")
     os.symlink(root / "DEF", root / "link-to-DEF")
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "xyz").mkdir(parents=True)
+    (elsewhere / "ABC").mkdir()
+    (elsewhere / "readme.txt").write_text("plain text\n")
     return os.path.realpath(root), os.path.realpath(tmp_path / "vm-share")
+
+
+def listed(root: str) -> tuple[str, ...]:
+    """The items `conf` lists by default: the three projects and AGENTS.md."""
+    return tuple(os.path.join(root, name) for name in ("ABC", "DEF", "ghi", "AGENTS.md"))
 
 
 @pytest.fixture
 def conf(tmp_path_factory, projects):
-    """A config file of this test's own, pointing at `projects`.
+    """A config file of this test's own, listing the items in `projects`.
 
     `config.CONFIG_PATH` is read at call time, so rebinding it keeps every
     test off the real ~/.config. Returns a function to save other settings.
@@ -51,10 +62,11 @@ def conf(tmp_path_factory, projects):
     original = config.CONFIG_PATH
     config.CONFIG_PATH = str(tmp_path_factory.mktemp("config") / "crenel-config.yaml")
     root, share = projects
+    default_items = listed(root)
 
-    def save(projects_root=root, share_dir=share, protected=(".git",)):
+    def save(items=default_items, share_dir=share, protected=(".git",)):
         error = config.save_settings(
-            config.Settings(projects_root=projects_root, share_dir=share_dir, protected=protected)
+            config.Settings(share_dir=share_dir, protected=protected, items=tuple(items))
         )
         assert error is None
         return config.CONFIG_PATH

@@ -1,9 +1,10 @@
 """The config file: what it holds, how it is read, and how it is written.
 
-One YAML file at `CONFIG_PATH` holds the things the settings dialog edits:
-the projects folder whose subfolders (and Markdown files) the window lists,
-the share folder the VM's virtiofs share points at, and the protected names, the folders or files
-inside each project shared Write that are made read-only (`.git` by default).
+One YAML file at `CONFIG_PATH` holds the share folder the VM's virtiofs
+share points at and the protected names, the folders or files inside each
+folder shared Write that are made read-only (`.git` by default), which the
+settings dialog edits, and the items: the folders and files the window
+lists, which its Add menu and delete icons edit.
 
 Every key is described once, in `KEYS`, and loading and rendering are driven
 from that table. Adding a setting is a `Settings` field, a `KEYS` row and a
@@ -22,10 +23,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
-from .shares import valid_name
+from .shares import item_kind, item_name, overlaps, valid_name
 
 try:
     import yaml
@@ -38,8 +39,7 @@ except ImportError:  # pragma: no cover - depends on how the app was started
 CONFIG_PATH = os.path.expanduser("~/.config/crenel/crenel-config.yaml")
 
 # The share folder offered on first run: visible in the home folder, so it is
-# obvious what the VM is pointed at. The projects folder has no default,
-# since guessing would mean listing (and offering to share) the wrong tree.
+# obvious what the VM is pointed at. The list of items starts out empty.
 DEFAULT_SHARE_DIR = "~/vm-share"
 DEFAULT_PROTECTED = (".git",)
 
@@ -52,21 +52,18 @@ COMMENT = "#"
 class Settings:
     """The config file as a record."""
 
-    projects_root: str = ""
     share_dir: str = DEFAULT_SHARE_DIR
     # The protected-names lines as written, comments included. See
     # `protected_names` for the ones in use.
     protected: tuple[str, ...] = DEFAULT_PROTECTED
+    # The folders and files the window lists: absolute, normalized paths,
+    # each shared under its last component, so no two end in the same name.
+    items: tuple[str, ...] = ()
 
     @property
     def protected_names(self) -> tuple[str, ...]:
         """The protected names in use: `protected` without its comment lines."""
         return tuple(line for line in self.protected if not is_comment(line))
-
-    @property
-    def root_path(self) -> str:
-        """The projects folder as a real absolute path, or "" if unset."""
-        return real_path(self.projects_root) if self.projects_root else ""
 
     @property
     def share_path(self) -> str:
@@ -96,15 +93,10 @@ FILE_COMMENT = """\
 # reformats it: your own comments and blank lines here will not survive.
 """
 
-ROOT_COMMENT = """\
-  # The folder whose subfolders Crenel lists, one row per project. Only the
-  # folders directly inside it are listed, never anything deeper.
-"""
-
 SHARE_COMMENT = """\
-  # The folder the VM's virtiofs share points at. Crenel mounts each project
+  # The folder the VM's virtiofs share points at. Crenel mounts each item
   # you share into it, so it must be empty apart from what Crenel puts there.
-  # It must not be inside the projects folder, or contain it.
+  # It must not be inside any item on the list, or contain one.
 """
 
 PROTECTED_COMMENT = """\
@@ -115,8 +107,15 @@ PROTECTED_COMMENT = """\
   # An item starting with "#" is a comment, kept but ignored.
 """
 
+ITEMS_COMMENT = """\
+  # The folders and files Crenel lists, one absolute path each (the window's
+  # Add menu and delete icons edit this). Each is shared under its own name,
+  # so no two may end in the same name. A file is only ever shared read-only.
+"""
+
 STRING = "string"
 LIST = "list"
+PATHS = "paths"
 
 
 @dataclass(frozen=True)
@@ -129,12 +128,12 @@ class Key:
 
 
 KEYS = (
-    Key("projects_root", "folders", "projects_root", STRING, ROOT_COMMENT),
     Key("share_dir", "folders", "share_dir", STRING, SHARE_COMMENT),
     Key("protected", "protection", "protected", LIST, PROTECTED_COMMENT),
+    Key("items", "sharing", "items", PATHS, ITEMS_COMMENT),
 )
 
-SECTIONS = ("folders", "protection")
+SECTIONS = ("folders", "protection", "sharing")
 
 assert sorted(key.field for key in KEYS) == sorted(f.name for f in fields(Settings))
 
@@ -161,7 +160,7 @@ def _indent_yaml(mapping: dict, indent: str) -> str:
 
 
 def _render_key(key: Key, value: Any) -> str:
-    if key.kind == LIST:
+    if key.kind in (LIST, PATHS):
         if not value:
             return f"{key.comment}  {key.name}: []\n"
         items = "".join(f"    - {_quote(item)}\n" for item in value)
@@ -227,6 +226,12 @@ def _read_key(config: dict, key: Key, default: Any) -> Any:
         lines = (item.strip() for item in value if isinstance(item, str))
         kept = (line for line in lines if is_comment(line) or valid_name(line))
         return tuple(dict.fromkeys(kept))
+    if key.kind == PATHS:
+        # Paths that are not absolute and normalized are dropped one by one.
+        if not isinstance(value, list):
+            return default
+        paths = (item.strip() for item in value if isinstance(item, str))
+        return tuple(dict.fromkeys(path for path in paths if is_item_path(path)))
     if not isinstance(value, str):
         return default
     return value.strip()
@@ -263,30 +268,85 @@ def save_settings(settings: Settings) -> str | None:
     return None
 
 
+def is_item_path(path: str) -> bool:
+    """Whether `path` is a form the list keeps: absolute, normalized, not "/"."""
+    return (
+        os.path.isabs(path)
+        and os.path.normpath(path) == path
+        and not path.startswith("//")
+        and valid_name(item_name(path))
+    )
+
+
 def folder_problems(settings: Settings) -> list[str]:
-    """Why `settings` cannot be used to list and share folders; [] if it can.
+    """Why `settings` cannot be used to list and share items; [] if it can.
 
     A share folder that does not exist yet is not a problem: Crenel creates
     it (see `ensure_share_dir`). The helper checks all of this again, as root.
     """
     problems = []
-    root, share = settings.root_path, settings.share_path
-    if not root:
-        problems.append("No projects folder is set. Choose one under Options ▸ Settings.")
-    elif not os.path.isdir(root):
-        problems.append(f"The projects folder does not exist:\n{root}")
+    share = settings.share_path
     if not share:
         problems.append("No share folder is set. Choose one under Options ▸ Settings.")
     elif os.path.exists(share) and not os.path.isdir(share):
         problems.append(f"The share folder is not a folder:\n{share}")
-    if root and share:
-        if root == share:
-            problems.append("The projects folder and the share folder must be different.")
-        elif share.startswith(root.rstrip("/") + "/"):
-            problems.append("The share folder must not be inside the projects folder.")
-        elif root.startswith(share.rstrip("/") + "/"):
-            problems.append("The projects folder must not be inside the share folder.")
+    if share:
+        for path in settings.items:
+            if overlaps(path, share):
+                problems.append(
+                    f"The share folder must not be inside, or contain, a listed item:\n{path}"
+                )
     return problems
+
+
+def resolve_item(path: str) -> str:
+    """`path` as the list stores it: the folders above it resolved, the last part kept.
+
+    A symlink as the last part is kept as a symlink, for `add_problems` to
+    refuse: sharing it would share whatever it points to, under its name.
+    """
+    path = os.path.expanduser(path.strip())
+    parent, name = os.path.split(os.path.abspath(path).rstrip("/") or "/")
+    return os.path.join(os.path.realpath(parent), name) if name else "/"
+
+
+def add_problems(path: str, settings: Settings) -> list[str]:
+    """Why `path` (as `resolve_item` gives it) cannot be added to the list; [] if it can."""
+    name = item_name(path)
+    if not valid_name(name):
+        return [f"{path} cannot be shared: it has no name of its own."]
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        return [f"{path} cannot be used: {exc.strerror or exc}."]
+    if os.path.islink(path):
+        return [f"{path} is a symlink. Add the folder or file it points to instead."]
+    if item_kind(path) is None:
+        return [f"{path} is not a folder or a regular file."]
+    if info.st_uid != os.getuid():
+        return [f"{path} is not owned by you, so Crenel will not share it."]
+    if path in settings.items:
+        return [f"{path} is already on the list."]
+    for other in settings.items:
+        if item_name(other) == name:
+            return [
+                f"Something named {name} is already on the list:\n{other}\n\n"
+                "The VM sees each item under its own name, so two cannot have the same one."
+            ]
+    share = settings.share_path
+    if share and overlaps(path, share):
+        return [f"{path} is the share folder, is inside it, or contains it."]
+    return []
+
+
+def with_item(settings: Settings, path: str) -> Settings:
+    """`settings` with `path` added to the list."""
+    return replace(settings, items=tuple(dict.fromkeys((*settings.items, path))))
+
+
+def without_item(settings: Settings, path: str) -> Settings:
+    """`settings` with `path` taken off the list."""
+    return replace(settings, items=tuple(p for p in settings.items if p != path))
 
 
 def protected_problems(names: Iterable[str]) -> list[str]:
@@ -301,7 +361,7 @@ def protected_problems(names: Iterable[str]) -> list[str]:
         if "/" in name:
             problems.append(
                 f"{name} is a path. A protected name must be directly inside each "
-                "project, like .vscode: anything deeper could be got around by "
+                "folder, like .vscode: anything deeper could be got around by "
                 "renaming the folder above it."
             )
         elif name in (".", ".."):

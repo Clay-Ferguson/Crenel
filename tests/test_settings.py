@@ -19,10 +19,10 @@ def make(qtbot):
 
 
 def test_it_shows_the_file(qtbot, conf, projects):
-    root, share = projects
+    _root, share = projects
     conf(protected=(".git", ".envrc"))
     dialog = make(qtbot)
-    assert dialog.root_edit.text() == root
+    assert not hasattr(dialog, "root_edit")  # there is no projects folder any more
     assert dialog.share_edit.text() == share
     assert dialog.protected_edit.toPlainText() == ".git\n.envrc"
     assert isinstance(dialog.protected_edit, QPlainTextEdit)
@@ -37,6 +37,17 @@ def test_save_writes_and_creates_the_share_folder(qtbot, conf, projects):
     assert dialog.result() == dialog.DialogCode.Accepted
     assert os.path.isdir(share)
     assert load_settings()[0].protected == (".git", ".vscode", ".envrc")
+
+
+def test_save_keeps_the_list_of_items(qtbot, conf, projects):
+    root, _share = projects
+    items = (os.path.join(root, "ghi"), os.path.join(root, "notes.txt"))
+    conf(items=items)
+    dialog = make(qtbot)
+    dialog.protected_edit.setPlainText(".envrc")
+    dialog._save()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    assert load_settings()[0].items == items
 
 
 def test_comment_lines_are_saved_but_ignored(qtbot, conf):
@@ -77,7 +88,7 @@ def test_overlapping_folders_are_refused(qtbot, conf, projects, dialogs):
     dialog = make(qtbot)
     dialog.share_edit.setText(os.path.join(root, "ABC"))
     dialog._save()
-    assert "inside the projects folder" in dialogs[-1][1]
+    assert "inside, or contain, a listed item" in dialogs[-1][1]
     assert load_settings()[0].share_dir != os.path.join(root, "ABC")
 
 

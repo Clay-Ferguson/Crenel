@@ -20,6 +20,7 @@ from crenel.shares import (
     RMDIR,
     UMOUNT,
     UNLINK,
+    UNLISTED,
     WRITE,
     Change,
     FolderState,
@@ -27,15 +28,15 @@ from crenel.shares import (
     Step,
     classify,
     find_targets,
-    list_project_files,
-    list_projects,
+    item_kind,
+    item_name,
     needs_change,
+    overlaps,
     parse_mountinfo,
     plan_changes,
     plan_share,
     read_states,
     render_step,
-    shareable_file_name,
     stray_entries,
     unescape,
 )
@@ -81,10 +82,18 @@ def test_parse_mountinfo_reads_the_mount_point_and_its_own_options():
     assert entries[1].read_only and not entries[0].read_only
 
 
-def test_list_projects_lists_real_folders_only(projects):
+def test_item_name_and_kind(projects):
     root, _share = projects
-    assert list_projects(root) == ["ABC", "DEF", "ghi"]
-    assert list_projects(root + "/missing") == []
+    assert item_name("/a/b/My App") == "My App"
+    assert item_kind(os.path.join(root, "ABC")) == FOLDER
+    assert item_kind(os.path.join(root, "notes.txt")) == FILE  # any file, not just Markdown
+    assert item_kind(os.path.join(root, "link-to-DEF")) is None  # a symlink is never followed
+    assert item_kind(os.path.join(root, "missing")) is None
+
+
+def test_overlaps():
+    assert overlaps("/a/b", "/a/b") and overlaps("/a/b/c", "/a/b") and overlaps("/a", "/a/b")
+    assert not overlaps("/a/bc", "/a/b") and not overlaps("/a/b", "/a/c")
 
 
 def test_find_targets(projects):
@@ -108,7 +117,8 @@ def test_find_targets_takes_folders_and_files_but_never_a_symlink(tmp_path):
 
 def classify_with(entries, is_same_dir=same, found=GIT, protected=GIT):
     return classify(
-        "ABC", ROOT, SHARE, entries, protected, is_same_dir=is_same_dir, targets=targets(found)
+        "ABC", ROOT + "/ABC", SHARE, entries, protected,
+        is_same_dir=is_same_dir, targets=targets(found),
     )
 
 
@@ -167,7 +177,7 @@ def test_needs_change_counts_protections():
 
 def plan(mode, entries, protected=GIT, found=GIT, is_same_dir=same):
     return plan_share(
-        Change("ABC", mode), ROOT, SHARE, protected, entries,
+        Change("ABC", mode, FOLDER, ROOT + "/ABC"), SHARE, protected, entries,
         stage=STAGE, is_same_dir=is_same_dir, targets=targets(found),
     ).steps
 
@@ -263,27 +273,30 @@ def test_stray_entries_allows_only_mounts_and_empty_folders_and_files(tmp_path):
 
 
 
-# -- the projects folder's Markdown files ---------------------------------------------
+# -- not on the list ---------------------------------------------------------------
 
 
-def test_shareable_file_names():
-    for good in ("AGENTS.md", "notes.MD", "My Notes.Md", "\udcff.md"):
-        assert shareable_file_name(good), good
-    for bad in ("notes.txt", ".md", ".hidden.md", "a/b.md", "md", "", "x.md\0", None, 7):
-        assert not shareable_file_name(bad), bad
+def test_a_name_not_on_the_list_is_hidden_or_a_conflict():
+    assert classify("old", "", SHARE, [], GIT).mode == HIDDEN
+    state = classify("old", "", SHARE, [entry(SHARE + "/old", ro=True)], GIT, is_same_dir=same)
+    assert state.mode == CONFLICT and state.detail == UNLISTED and state.path == ""
 
 
-def test_list_project_files_lists_real_markdown_files_only(projects):
-    root, _share = projects
-    os.symlink(os.path.join(root, "AGENTS.md"), os.path.join(root, "CLAUDE.md"))
-    for name in ("README.MD", ".secret.md"):
-        with open(os.path.join(root, name), "w") as handle:
-            handle.write("x")
-    os.mkdir(os.path.join(root, "folder.md"))
-    # notes.txt is not Markdown, .secret.md is hidden, CLAUDE.md is a link,
-    # folder.md is a folder.
-    assert list_project_files(root) == ["AGENTS.md", "README.MD"]
-    assert list_project_files(root + "/missing") == []
+def test_a_name_not_on_the_list_can_only_be_hidden():
+    shared = [entry(SHARE + "/old"), entry(SHARE + "/old/.git", ro=True)]
+    steps = plan_share(Change("old", HIDDEN), SHARE, GIT, shared, stage=STAGE).steps
+    assert steps == [
+        Step(UMOUNT, SHARE + "/old/.git"), Step(UMOUNT, SHARE + "/old"), Step(RMDIR, SHARE + "/old")
+    ]
+    try:
+        plan_share(Change("old", READ), SHARE, GIT, shared, stage=STAGE)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a share with no path was planned")
+
+
+# -- files -----------------------------------------------------------------------------
 
 
 F = SHARE + "/AGENTS.md"
@@ -292,12 +305,13 @@ FSRC = ROOT + "/AGENTS.md"
 
 
 def classify_file_with(entries, is_same_dir=same):
-    return classify("AGENTS.md", ROOT, SHARE, entries, GIT, kind=FILE, is_same_dir=is_same_dir)
+    return classify("AGENTS.md", FSRC, SHARE, entries, GIT, kind=FILE, is_same_dir=is_same_dir)
 
 
 def test_classify_file():
-    assert classify_file_with([]) == FolderState("AGENTS.md", HIDDEN, kind=FILE)
-    assert classify_file_with([entry(F, ro=True)]) == FolderState("AGENTS.md", READ, kind=FILE)
+    assert classify_file_with([]) == FolderState("AGENTS.md", HIDDEN, kind=FILE, path=FSRC)
+    read = FolderState("AGENTS.md", READ, kind=FILE, path=FSRC)
+    assert classify_file_with([entry(F, ro=True)]) == read
     stale = classify_file_with([entry(F, ro=True)], is_same_dir=differ)
     assert stale.mode == READ and not stale.current
     assert classify_file_with([entry(F)]).mode == CONFLICT  # read-write
@@ -318,22 +332,39 @@ def test_needs_change_for_a_file():
     assert needs_change(state(CONFLICT), READ)
 
 
-def test_read_states_lists_projects_then_files(projects):
+def test_read_states_lists_folders_then_files_from_anywhere(projects):
     root, share = projects
     os.mkdir(share)
-    with open(os.path.join(root, "a-notes.md"), "w") as handle:
-        handle.write("x")
-    states = read_states(root, share, GIT)
-    assert list(states) == ["ABC", "DEF", "ghi", "a-notes.md", "AGENTS.md"]
-    assert [s.kind for s in states.values()] == [FOLDER] * 3 + [FILE] * 2
+    elsewhere = os.path.join(os.path.dirname(root), "elsewhere")
+    items = [
+        os.path.join(root, "AGENTS.md"),
+        os.path.join(elsewhere, "xyz"),
+        os.path.join(root, "ghi"),
+        os.path.join(elsewhere, "readme.txt"),
+        os.path.join(root, "ABC"),
+        os.path.join(elsewhere, "ABC"),        # a second ABC: skipped
+        os.path.join(root, "gone"),            # missing: kept, as a folder
+        os.path.join(root, "link-to-DEF"),     # a symlink: kept, never followed
+    ]
+    states = read_states(items, share, GIT)
+    assert list(states) == ["ABC", "ghi", "gone", "link-to-DEF", "xyz", "AGENTS.md", "readme.txt"]
+    assert [s.kind for s in states.values()] == [FOLDER] * 5 + [FILE] * 2
     assert all(s.mode == HIDDEN for s in states.values())
-    assert states["ABC"].targets == GIT
+    assert states["ABC"].path == os.path.join(root, "ABC") and states["ABC"].targets == GIT
     assert states["AGENTS.md"].targets == ()
+    assert [n for n, s in states.items() if not s.exists] == ["gone", "link-to-DEF"]
+
+
+def test_read_states_lists_what_is_mounted_but_not_on_the_list(projects):
+    root, share = projects
+    os.mkdir(share)
+    states = read_states([os.path.join(root, "ABC")], share, GIT)
+    assert list(states) == ["ABC"]  # nothing is mounted here, so no extra rows
 
 
 def file_plan(mode, entries):
     return plan_share(
-        Change("AGENTS.md", mode, FILE), ROOT, SHARE, GIT, entries, stage=STAGE
+        Change("AGENTS.md", mode, FILE, FSRC), SHARE, GIT, entries, stage=STAGE
     ).steps
 
 
@@ -354,7 +385,7 @@ def test_hiding_a_file_unmounts_it_and_removes_the_mount_point():
 
 def test_plan_changes_plans_files_and_folders_alike():
     plans = plan_changes(
-        [Change("ABC", READ), Change("AGENTS.md", READ, FILE)], ROOT, SHARE, GIT, [],
+        [Change("ABC", READ, FOLDER, SRC), Change("AGENTS.md", READ, FILE, FSRC)], SHARE, GIT, [],
         stage=STAGE, is_same_dir=same, targets=targets(),
     )
     assert plans[0].steps[0] == Step(BIND, S, SRC)

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from .config import Settings
 from .shares import Change
 
-PROTOCOL = 3
+PROTOCOL = 4
 
 # pkexec's own exit codes: the password dialog was dismissed, or polkit said
 # no (or pkexec could not run the program at all).
@@ -25,11 +25,13 @@ def build_request(settings: Settings, changes: Iterable[Change], force: bool = F
     """The JSON object the helper reads from stdin."""
     return {
         "protocol": PROTOCOL,
-        "root": settings.root_path,
         "share": settings.share_path,
         "protected": list(settings.protected_names),
         "force": force,
-        "changes": [{"name": c.name, "mode": c.mode, "kind": c.kind} for c in changes],
+        "changes": [
+            {"name": c.name, "path": c.path or None, "mode": c.mode, "kind": c.kind}
+            for c in changes
+        ],
     }
 
 
